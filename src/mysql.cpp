@@ -1322,8 +1322,23 @@ int MyResult::bind(MYSQL_STMT *stmt) {
                 // for all other types (treated as string)
             default:
                 bindbuf[i].buffer_type = MYSQL_TYPE_STRING;
-                bindbuf[i].buffer = malloc(sizeof(char) * (field[i].length + 1));
-                bindbuf[i].buffer_length = field[i].length + 1;
+                {
+                    // the byte after the buffer that the library is given holds the terminator, which the library
+                    // never writes over: a value of the column's length + 1 bytes (MySQL 8 can give a longer value
+                    // than the column's length) is read again (see refetchTruncated()), not given without its
+                    // terminator; the length is limited so that the size with the terminator cannot wrap
+                    unsigned long blen = field[i].length < ULONG_MAX ? field[i].length : ULONG_MAX - 1;
+                    void* buf = malloc(static_cast<size_t>(blen) + 1);
+                    bindbuf[i].buffer = buf;
+                    if (buf) {
+                        static_cast<char*>(buf)[blen] = '\0';
+                        bindbuf[i].buffer_length = blen;
+                    } else {
+                        // the library writes nothing into a buffer of no length: every value of the column is read
+                        // again, which reports an allocation that fails
+                        bindbuf[i].buffer_length = 0;
+                    }
+                }
                 break;
         }
         bi[i].mnull = 0;
@@ -1363,7 +1378,9 @@ int MyResult::refetchTruncated(MYSQL_STMT* stmt, ExceptionSink* xsink) {
             continue;
         }
         unsigned long len = bi[i].mlen;
-        // a string is terminated after its length
+        // a string is terminated after its length: the byte after the buffer that the library is given holds the
+        // terminator, which the library never writes over, so that a later value of the whole length is terminated
+        // too (the library terminates only a value shorter than the buffer)
         unsigned long size = len + 1;
         void* nb = realloc(bindbuf[i].buffer, size);
         if (!nb) {
@@ -1372,8 +1389,9 @@ int MyResult::refetchTruncated(MYSQL_STMT* stmt, ExceptionSink* xsink) {
                 "the row", size, i);
             return -1;
         }
+        static_cast<char*>(nb)[len] = '\0';
         bindbuf[i].buffer = nb;
-        bindbuf[i].buffer_length = size;
+        bindbuf[i].buffer_length = len;
         rebind = true;
         if (mysql_stmt_fetch_column(stmt, &bindbuf[i], i, 0)) {
             bind();

@@ -925,6 +925,31 @@ class MysqlTest inherits QUnit::Test {
             stmt.bind("ab");
             assertEq(("abx", "aby", "abz"), (map $1.s, stmt.fetchRows(-1)), "SQLStatement shorter");
         }
+        # values of the length of a select-list parameter's column on MySQL 8 (65535 bytes) and one and two bytes
+        # longer: one that fills the buffer that the column is bound with whole is given with its terminator, and a
+        # longer one is read again; through every way of reading a row (selectRows() and SQLStatement read a string
+        # to its terminator)
+        foreach int n in (65535, 65536, 65537) {
+            string v = strmul("d", n);
+            string what = sprintf("%d bytes", n);
+            assertEq(v, db.selectRow("select %v as s", v).s, "selectRow(): " + what);
+            assertEq(v, db.selectRows("select %v as s", v)[0].s, "selectRows(): " + what);
+            assertEq(v, db.select("select %v as s", v).s[0], "select(): " + what);
+            SQLStatement stmt(db);
+            on_exit stmt.close();
+            stmt.prepare("select %v as s");
+            stmt.bind(v);
+            assertTrue(stmt.next(), "SQLStatement row: " + what);
+            assertEq(v, stmt.fetchRow().s, "SQLStatement: " + what);
+        }
+        # an empty value: a column of no length
+        assertEq("", db.selectRows("select '' as s")[0].s, "empty");
+        assertEq("", db.selectRow("select '' as s").s, "empty: selectRow()");
+        # a row read again into a buffer of its length, then a row one byte longer (300000 and 300001 bytes, longer
+        # than the column's buffer on MySQL 8): the second is read again too, not given without its terminator
+        # (selectRows() reads a string to its terminator)
+        assertEq((s3, s3 + "x"), (map $1.s, db.selectRows("select concat(%v, t.x) as s, t.n from (select '' as x, "
+            "1 as n union all select 'x', 2) t order by t.n", s3)), "consecutive lengths");
         # a binary value: its bytes (MySQL 8 gives a binary select-list parameter as a string, also a short one); with
         # a NUL byte appended, it is a binary column
         binary b = binary(strmul("x", 100000));
