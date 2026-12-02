@@ -116,6 +116,7 @@ class MysqlTest inherits QUnit::Test {
         addTestCase("fetch error test", \fetchErrorTest());
         addTestCase("unsigned integer test", \unsignedIntegerTest());
         addTestCase("long values test", \longValuesTest());
+        addTestCase("fetchRow() without a current row test", \fetchRowWithoutRowTest());
 
         set_return_value(main());
     }
@@ -888,6 +889,58 @@ class MysqlTest inherits QUnit::Test {
 
     # Test timezone handling
     #! an error that the server raises while the rows are fetched is raised (qore#6497)
+    #! SQLStatement::fetchRow() raises an error when no row is current, instead of returning the contents of the
+    #! result buffers, which no row has been fetched into (issue #67)
+    fetchRowWithoutRowTest() {
+        Datasource db(connstr);
+        on_exit db.rollback();
+        # a value of an earlier query, whose memory the buffers of the statement can reuse
+        string prev = strmul("p", 1000);
+        assertEq(prev, db.selectRow("select %v as s", prev).s);
+
+        SQLStatement stmt(db);
+        on_exit stmt.close();
+        stmt.prepare("select t.s from (select 'a' as s, 1 as n union all select 'b', 2) t order by t.n");
+        # before next(): the statement is executed by fetchRow(), but no row has been fetched
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+        assertTrue(stmt.next());
+        assertEq({"s": "a"}, stmt.fetchRow());
+        # the current row can be fetched again
+        assertEq({"s": "a"}, stmt.fetchRow());
+        assertTrue(stmt.next());
+        assertEq({"s": "b"}, stmt.fetchRow());
+        # after the last row
+        assertFalse(stmt.next());
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+
+        # executed again: no row is current until next()
+        stmt.exec();
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+        assertTrue(stmt.next());
+        assertEq({"s": "a"}, stmt.fetchRow());
+        # fetchRows() reads the rows after the current one, and no row is current after it
+        assertEq(({"s": "b"},), stmt.fetchRows(-1));
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+
+        # getValue() and the access of a column as a member of the statement read the current row as fetchRow() does
+        stmt.exec();
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.getValue());
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", sub () { auto v = stmt.s; delete v; });
+        assertTrue(stmt.next());
+        assertEq({"s": "a"}, stmt.getValue());
+        assertEq("a", stmt.s);
+
+        # the rows read by fetchColumns() and fetchColumnar() leave no row current either
+        stmt.exec();
+        assertTrue(stmt.next());
+        assertEq({"s": ("b",)}, stmt.fetchColumns(-1));
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+        stmt.exec();
+        assertTrue(stmt.next());
+        assertEq(("b",), asList(stmt.fetchColumnar(-1).getColumn("s")));
+        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+    }
+
     # a string or binary value longer than the buffer of its column (ex: MySQL 8 gives a select-list parameter a
     # length of 64 KB) is read whole, in rows with short values and NULLs too (issue #59)
     longValuesTest() {
