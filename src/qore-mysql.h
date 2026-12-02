@@ -739,6 +739,10 @@ public:
     DLLLOCAL QoreColumnarResult* fetchColumnar(int rows, ExceptionSink* xsink);
 #endif
     DLLLOCAL bool next(ExceptionSink* xsink);
+
+private:
+    //! true while next() has fetched a row into the result buffers that fetchRow() returns (issue #67)
+    bool have_row = false;
 };
 
 #endif // _QORE_MYSQL_H

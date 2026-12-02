@@ -2318,6 +2318,7 @@ int QoreMysqlBindNode::bindValue(const QoreMysqlConnection& conn, MYSQL_BIND* bu
 }
 
 int QoreMysqlPreparedStatement::prepare(const QoreString& n_sql, const QoreListNode* args, bool n_parse, ExceptionSink* xsink) {
+   have_row = false;
    assert(!str);
    // create copy of string and convert encoding if necessary
    str = n_sql.convertEncoding(ds->getQoreEncoding(), xsink);
@@ -2349,6 +2350,8 @@ int QoreMysqlPreparedStatement::define(ExceptionSink *xsink) {
 }
 
 int QoreMysqlPreparedStatement::exec(ExceptionSink* xsink) {
+   // a new result: no row is current until next() fetches one
+   have_row = false;
    return execIntern(xsink);
 }
 
@@ -2360,30 +2363,39 @@ int QoreMysqlPreparedStatement::exec(ExceptionSink* xsink) {
 */
 int QoreMysqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
    assert(stmt);
+   have_row = false;
    myres.set(stmt);
    return 0;
 }
 
 QoreHashNode* QoreMysqlPreparedStatement::fetchRow(ExceptionSink* xsink) {
-   if (!myres) {
-      xsink->raiseException("DBI:MYSQL-FETCH-ROW-ERROR", "call SQLStatement::next() before calling SQLStatement::fetchRow()");
+   // without a current row, the result buffers hold no value of the result (issue #67)
+   if (!myres || !have_row) {
+      xsink->raiseException("DBI:MYSQL-FETCH-ROW-ERROR", "no row is current: SQLStatement::next() must be called and "
+         "return True before SQLStatement::fetchRow()");
       return 0;
    }
    return myres.getSingleRow(xsink);
 }
 
 QoreListNode* QoreMysqlPreparedStatement::fetchRows(int rows, ExceptionSink *xsink) {
+   // the rows are read after the current one, which is no longer current
+   have_row = false;
    ReferenceHolder<QoreListNode> l(new QoreListNode, xsink);
    return !getDataRows(**l, xsink, rows) ? l.release() : 0;
 }
 
 QoreHashNode* QoreMysqlPreparedStatement::fetchColumns(int rows, ExceptionSink *xsink) {
+   // the rows are read after the current one, which is no longer current
+   have_row = false;
    ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
    return !getDataColumns(**h, xsink, rows) ? h.release() : 0;
 }
 
 #ifdef QDBI_METHOD_STMT_FETCH_COLUMNAR
 QoreColumnarResult* QoreMysqlPreparedStatement::fetchColumnar(int rows, ExceptionSink *xsink) {
+   // the rows are read after the current one, which is no longer current
+   have_row = false;
    return getDataColumnar(rows, xsink);
 }
 #endif
@@ -2543,7 +2555,8 @@ QoreHashNode* QoreMysqlBindGroup::describe(ExceptionSink *xsink) {
 
 bool QoreMysqlPreparedStatement::next(ExceptionSink* xsink) {
    assert(stmt);
-   return qore_mysql_stmt_fetch(*ds, stmt, mydata->db, xsink, &myres) > 0;
+   have_row = qore_mysql_stmt_fetch(*ds, stmt, mydata->db, xsink, &myres) > 0;
+   return have_row;
 }
 
 static int mysql_stmt_api_prepare(SQLStatement* stmt, const QoreString& str, const QoreListNode* args, ExceptionSink* xsink) {
