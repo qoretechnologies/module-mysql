@@ -935,10 +935,20 @@ class MysqlTest inherits QUnit::Test {
         assertTrue(stmt.next());
         assertEq({"s": ("b",)}, stmt.fetchColumns(-1));
         assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
-        stmt.exec();
-        assertTrue(stmt.next());
-        assertEq(("b",), asList(stmt.fetchColumnar(-1).getColumn("s")));
-        assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+        # the columnar API is optional in Qore: called dynamically, and skipped when the build does not have it (as in
+        # columnarResultTest()); checked last, so that the checks above run in every build
+        try {
+            stmt.exec();
+            assertTrue(stmt.next());
+            auto columnar_stmt = stmt;
+            assertEq(("b",), asList(columnar_stmt.fetchColumnar(-1).getColumn("s")));
+            assertThrows("DBI:MYSQL-FETCH-ROW-ERROR", \stmt.fetchRow());
+        } catch (hash<ExceptionInfo> ex) {
+            if (isMissingColumnarApi(ex)) {
+                testSkip("Qore columnar DBI APIs are not available in this Qore build");
+            }
+            rethrow;
+        }
     }
 
     # a string or binary value longer than the buffer of its column (ex: MySQL 8 gives a select-list parameter a
