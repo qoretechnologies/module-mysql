@@ -1,0 +1,151 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+# test-platform: macos - sandbox network policy for mysql TCP connections
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires mysql
+%exec-class MysqlDestinationOptionsTest
+
+#! The mysql driver declares that none of its options chooses the connection target (qore#8346)
+/** The driver declares DBI_CAP_DESTINATION_OPTIONS and registers every option with option flags, none with
+    QDBI_OPT_DESTINATION or QDBI_OPT_SENSITIVE: the setter of an option is not code that chose the connection, so a
+    sandboxed setter of an option of a datasource that trusted code configured does not make its open checked
+    against the setter's sandbox.  A driver that declares nothing counts the setter of every option (fail-closed).
+
+    No database is needed: a listening socket of the test shows whether the driver connected, and the sandbox denies
+    the loopback addresses, so a checked open is refused before the driver connects.
+
+    Needs a Qore with DBI destination options (QORE_HAVE_DBI_DESTINATION_OPTIONS, qore#8343); the test skips
+    otherwise.
+*/
+class MysqlDestinationOptionsTest inherits QUnit::Test {
+    public {
+        #! the driver
+        const Driver = "mysql";
+
+        #! the guard against a hang when the fixture waits for the driver; never an expected time
+        const FixtureTimeout = 10s;
+
+        #! the code of the sandboxed Program
+        const Source = "%modern
+nothing sub set_option(Datasource ds, string opt, auto val) {
+    ds.setOption(opt, val);
+}
+
+nothing sub set_host(Datasource ds, string host) {
+    ds.setHostName(host);
+}
+";
+    }
+
+    constructor() : QUnit::Test("MysqlDestinationOptionsTest", "1.0", \ARGV) {
+        addTestCase("the driver declares its options", \testDeclared());
+        addTestCase("a sandboxed option setter does not choose the connection", \testOptionSetter());
+        set_return_value(main());
+    }
+
+    setUp() {
+        if (!haveDestinationOptions()) {
+            testSkip("this Qore has no DBI destination options (qore#8343)");
+        }
+    }
+
+    #! returns True if this Qore has DBI destination options (qore#8343)
+    static bool haveDestinationOptions() {
+        Program p(PO_NEW_STYLE);
+        try {
+            p.parse("int sub f() { return DBI_CAP_DESTINATION_OPTIONS; }", "check");
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    testDeclared() {
+        assertTrue(inlist("DestinationOptions", dbi_get_driver_capability_list(Driver)), "the capability");
+        hash<auto> opts = dbi_get_driver_options(Driver);
+        # every option is registered with option flags, not sensitive
+        foreach hash<auto> i in (opts.pairIterator()) {
+            assertFalse(i.value.sensitive, sprintf("%y is not sensitive", i.key));
+            # an option whose name names a credential is masked by its name whatever its flags
+            # (q_dbi_option_name_is_sensitive() in Qore)
+            if (i.key !~ /(pass|pwd|secret|token|key|cred|conn|url|dsn|auth)/i) {
+                assertTrue(i.value.showable, sprintf("%y is registered with option flags", i.key));
+            }
+        }
+    }
+
+    #! returns a Program governed by a sandbox that denies the loopback addresses
+    static Program sandboxed() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        sm.addNetworkDeniedIPRange("127.0.0.0/8");
+        # only the network policy is tested here
+        sm.setRawDatasourcePolicy(True);
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule(Driver);
+        p.parse(Source, "mysql-destination-options");
+        p.setSandboxManager(sm);
+        return p;
+    }
+
+    #! returns a datasource that trusted code configured for the given port of 127.0.0.1
+    static Datasource configured(int port) {
+        return new Datasource({"type": Driver, "host": "127.0.0.1", "port": port, "db": "nothing", "user": "nobody", "pass": "nothing", "options": {"connect-timeout": 5}});
+    }
+
+    #! opens the datasource in the background; returns the error, or "NONE"
+    static Queue openInBackground(Datasource ds) {
+        Queue done();
+        background sub () {
+            try {
+                ds.open();
+                ds.close();
+                done.push("NONE");
+            } catch (hash<ExceptionInfo> ex) {
+                done.push(ex.err);
+            }
+        }();
+        return done;
+    }
+
+    testOptionSetter() {
+        Program p = sandboxed();
+        Socket server();
+        server.bind("127.0.0.1:0", True);
+        server.listen();
+        on_exit server.close();
+        int port = server.getSocketInfo().port;
+
+        # control: the sandboxed code sets the host, which chooses the connection: the open is refused before the
+        # driver connects
+        {
+            Datasource ds = configured(port);
+            p.callFunction("set_host", ds, "127.0.0.1");
+            Queue done = openInBackground(ds);
+            assertEq("NETWORK-ACCESS-DENIED", done.get(FixtureTimeout), "the host setter chose the connection");
+            assertFalse(server.isDataAvailable(0), "the driver did not connect");
+        }
+
+        # the sandboxed code sets an option: it chose nothing, and the driver connects
+        Datasource ds = configured(port);
+        p.callFunction("set_option", ds, "timezone", "+01:00");
+        Queue done = openInBackground(ds);
+        *Socket peer = server.accept(FixtureTimeout);
+        assertTrue(exists peer, "the driver connected");
+        if (peer) {
+            peer.shutdown();
+            peer.close();
+        }
+        # the fixture is no database server: the open fails, but not with a sandbox error
+        string err = done.get(FixtureTimeout);
+        assertNeq("NETWORK-ACCESS-DENIED", err, "the option setter did not choose the connection");
+        assertNeq("NONE", err, "the fixture is no database server");
+    }
+}

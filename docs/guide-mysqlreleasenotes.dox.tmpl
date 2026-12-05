@@ -5,6 +5,9 @@
     @tableofcontents
 
     @section mysql2_2 mysql Driver Version 2.2
+    - the driver declares that none of its options chooses the connection target, so code in a sandbox that only
+      sets an option of a datasource that other code configured does not choose the connection (see @ref mysql_sandbox)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8346">issue 8346</a>)
     - connection values are masked in driver diagnostics (see @ref mysqlerrorinfoguide)
     - in a %Qore version that checks DBI connections against the sandbox, the driver reports the destination of a
       connection and connects to the checked socket or addresses only (see @ref mysql_sandbox)
