@@ -21,6 +21,10 @@
     test, whose accepted connection proves that the driver connected to the checked destination; the fixture then
     closes it, and the open fails.  The sandboxes allow precisely, so that a wrong report fails the case.
 
+    The sandboxes of the destination checks allow raw datasources (qore#8320), so that the code that they govern
+    may choose the connection target and the destination check is reached; a sandbox that does not allow them
+    refuses the open before the destination is checked (qore#8455).
+
     Needs a Qore with the DBI sandbox check (DBI_CAP_LOCAL_ONLY); the test skips otherwise.
 */
 class MysqlSandboxTest inherits QUnit::Test {
@@ -47,6 +51,7 @@ class MysqlSandboxTest inherits QUnit::Test {
         addTestCase("the UNIX socket is checked and connected to", \testSocket());
         addTestCase("a socket directory replaced after the check is not used", \testPinnedSocketSwap());
         addTestCase("a socket replaced by a link after the check is not used", \testPinnedSocketLeafSwap());
+        addTestCase("a sandbox refuses raw datasources by default", \testRawDefault());
         set_return_value(main());
     }
 
@@ -86,10 +91,20 @@ class MysqlSandboxTest inherits QUnit::Test {
         }
     }
 
-    #! returns a Program governed by the sandbox with a function that opens a connection
+    #! lets the code that the sandbox governs choose the target of a datasource (qore#8320), so that the
+    #! destination check is reached; changes no other policy of the sandbox
+    static SandboxManager allowRaw(SandboxManager sm) {
+%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        sm.setRawDatasourcePolicy(True);
+%endif
+        return sm;
+    }
+
+    #! returns a Program governed by the sandbox, which allows raw datasources, with a function that opens a
+    #! connection
     static Program sandboxed(SandboxManager sm) {
         Program p(PO_NEW_STYLE);
-        p.setSandboxManager(sm);
+        p.setSandboxManager(allowRaw(sm));
         p.parse("string sub open(hash<auto> c) {
     try {
         Datasource ds(c);
@@ -229,6 +244,9 @@ setenv(\"MYSQL_UNIX_PORT\", \"/nonexistent/mysql.sock\");
 SandboxManager sm();
 sm.setNetworkDefaultPolicy(True);
 sm.setFilesystemDefaultPolicy(True);
+%%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+sm.setRawDatasourcePolicy(True);
+%%endif
 Program p(PO_NEW_STYLE);
 p.setSandboxManager(sm);
 p.parse(\"string sub open(*string host) { try { Datasource ds({\\\"type\\\": \\\"mysql\\\", \\\"user\\\": \\\"nobody\\\", \\\"pass\\\": \\\"nothing\\\", \\\"db\\\": \\\"nothing\\\", \\\"host\\\": host}); ds.open(); } catch (hash<ExceptionInfo> ex) { return ex.err; } return \\\"NONE\\\"; }\", \"child\");
@@ -248,6 +266,9 @@ sm.setNetworkDefaultPolicy(True);
 sm.setFilesystemDefaultPolicy(False);
 sm.addFilesystemAllowedPath(%s, QSEC_READ | QSEC_WRITE);
 sm.addFilesystemAllowedPath(%s, QSEC_READ | QSEC_WRITE);
+%%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+sm.setRawDatasourcePolicy(True);
+%%endif
 Program p(PO_NEW_STYLE);
 p.setSandboxManager(sm);
 p.parse(\"string sub open() { try { Datasource ds({\\\"type\\\": \\\"mysql\\\", \\\"user\\\": \\\"nobody\\\", \\\"pass\\\": \\\"nothing\\\", \\\"db\\\": \\\"nothing\\\"}); ds.open(); } catch (hash<ExceptionInfo> ex) { return ex.err + \\\": \\\" + ex.desc; } return \\\"NONE\\\"; }\", \"child\");
@@ -284,6 +305,10 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
         f.close();
         on_exit unlink(file);
         string probe = runPinChild(dir, file, allowed, file);
+        # a refusal by the sandbox is a failure of the fixture, not a module without pinned sockets (qore#8455)
+        if (probe =~ /-ACCESS-DENIED/) {
+            throw "FIXTURE-ERROR", "the probe of pinned sockets was refused by the sandbox: " + trim(probe);
+        }
         if (probe !~ /is not a UNIX socket/) {
             testSkip("this module does not connect through pinned sockets: " + trim(probe));
         }
@@ -426,6 +451,38 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
         assertRegex("nohost=DBI:MYSQL:CONNECT-ERROR", out, out);
         assertRegex("localhost=DBI:MYSQL:CONNECT-ERROR", out, out);
         assertRegex("denied=FILESYSTEM-ACCESS-DENIED", out, out);
+    }
+
+    #! a sandbox that does not allow raw datasources refuses the open of a datasource that its code created, before
+    #! the destination is checked (qore#8320)
+    testRawDefault() {
+%ifndef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
+        testSkip("this Qore has no raw datasource policy");
+%endif
+        # the destination is allowed: only the raw datasource policy refuses it
+        Socket server();
+        server.bind("127.0.0.1:0", True);
+        server.listen();
+        on_exit server.close();
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(denyTestNet());
+        p.parse("hash<auto> sub open(hash<auto> c) {
+    hash<auto> rv;
+    Datasource ds(c);
+    rv.created = True;
+    try {
+        ds.open();
+        rv.err = \"NONE\";
+    } catch (hash<ExceptionInfo> ex) {
+        rv.err = ex.err;
+    }
+    return rv;
+}", "mysql-sandbox-raw");
+        hash<auto> rv = p.callFunction("open", dummy({"host": "127.0.0.1", "port": server.getSocketInfo().port}));
+        assertTrue(rv.created, "the datasource is created");
+        assertEq("DATASOURCE-ACCESS-DENIED", rv.err, "the open is refused");
+        # a pending connection makes a listening socket readable
+        assertFalse(server.isDataAvailable(0), "the driver did not connect");
     }
 
     #! returns a shell-quoted string

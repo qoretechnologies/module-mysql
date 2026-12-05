@@ -42,11 +42,14 @@ class ConnectionSetupTest inherits QUnit::Test {
         if (mode == "interrupt") {
             p.setSandboxManager(sm);
         }
+        # this code creates the datasource and lends it to the worker, which only opens it: in interrupt mode the
+        # worker's Program has a sandbox, whose default raw datasource policy refuses a datasource whose target the
+        # sandboxed code chose itself (qore#8320, qore#8455), but not one that trusted code lent it
+        Datasource ds(cfg);
         p.parse("%modern
-sub run(Queue done, hash<auto> cfg) {
+sub run(Queue done, Datasource ds) {
     hash<auto> result;
     try {
-        Datasource ds(cfg);
         ds.open();
         result.err = \"NONE\";
     } catch (hash<ExceptionInfo> ex) {
@@ -55,7 +58,7 @@ sub run(Queue done, hash<auto> cfg) {
     }
     done.push(result);
 }", "connection-setup-worker");
-        int tid = background p.callFunction("run", done, cfg);
+        int tid = background p.callFunction("run", done, ds);
         *Socket peer = server.accept(5s);
         if (!peer) {
             hash<auto> result = done.get(1s);
