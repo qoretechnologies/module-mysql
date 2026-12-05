@@ -92,6 +92,12 @@ extern "C" DLLEXPORT void mysql_qore_module_desc(QoreModuleInfo& mod_info) {
 
 // driver capabilities
 static int mysql_caps = DBI_CAP_NONE
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+   // the driver declares the options that choose the connection target: none of its options does, so the setters of
+   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // (qore#8346)
+   | DBI_CAP_DESTINATION_OPTIONS
+#endif
 #ifdef HAVE_MYSQL_COMMIT
    | DBI_CAP_TRANSACTION_MANAGEMENT
 #endif
@@ -3176,12 +3182,22 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     methods.add(QDBI_METHOD_OPT_SET, mysql_opt_set);
     methods.add(QDBI_METHOD_OPT_GET, mysql_opt_get);
 
-    methods.registerOption(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
-    methods.registerOption(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
-    methods.registerOption(DBI_OPT_NUMBER_NUMERIC, "when set, numeric/decimal values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
-    methods.registerOption(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
-    methods.registerOption(MYSQL_OPT_COLLATION, "set the client-side collation value for the connection", stringTypeInfo);
-    methods.registerOption(QORE_MYSQL_OPT_CONNECT_TIMEOUT, "connection timeout in seconds; 0 uses the native "
+    // the options choose nothing (no connection target, no credential): with a Qore library that has destination
+    // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
+    // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
+    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+#ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
+        methods.registerOption(name, desc, type, 0);
+#else
+        methods.registerOption(name, desc, type);
+#endif
+    };
+    register_plain_option(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
+    register_plain_option(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
+    register_plain_option(DBI_OPT_NUMBER_NUMERIC, "when set, numeric/decimal values are returned as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'optimal-numbers'");
+    register_plain_option(DBI_OPT_TIMEZONE, "set the server-side timezone, value must be a string in the format accepted by Timezone::constructor() on the client (ie either a region name or a UTC offset like \"+01:00\"), if not set the server's time zone will be assumed to be the same as the client's", stringTypeInfo);
+    register_plain_option(MYSQL_OPT_COLLATION, "set the client-side collation value for the connection", stringTypeInfo);
+    register_plain_option(QORE_MYSQL_OPT_CONNECT_TIMEOUT, "connection timeout in seconds; 0 uses the native "
         "client default; applies when opening or reconnecting", bigIntTypeInfo);
 
     // register database functions with DBI subsystem
