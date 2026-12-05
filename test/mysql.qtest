@@ -135,6 +135,33 @@ class MysqlTest inherits QUnit::Test {
         db.open();
         assertNothing(db.getOption("collation"));
         assertThrows("MYSQL-COLLATION-ERROR", \db.setOption(), ("collation", "xxx"));
+
+        # a valid collation name is set and kept
+        db.setOption("collation", "utf8mb4_bin");
+        assertEq("utf8mb4_bin", db.getOption("collation"));
+        assertEq("utf8mb4_bin", db.selectRow("select @@collation_connection as c").c);
+
+        # qore#8577: the value is not put into SQL: a quote would end the collation literal and add a user variable
+        # assignment to the "set" statement
+        db.exec("set @qore_8577 = null");
+        db.commit();
+        string injected = "utf8mb4_general_ci', @qore_8577 = 'injected";
+        assertThrows("MYSQL-COLLATION-ERROR", "invalid collation name", \db.setOption(), ("collation", injected));
+        assertEq(NULL, db.selectRow("select @qore_8577 as v").v);
+        # the failed setting leaves the collation that was set before
+        assertEq("utf8mb4_bin", db.getOption("collation"));
+        assertEq("utf8mb4_bin", db.selectRow("select @@collation_connection as c").c);
+
+        foreach string bad in (("utf8mb4_bin;", "utf8mb4 bin", "utf8mb4_bin\\", "utf8mb4_bin\n", "utf8mb4_bin-x",
+                "utf8mb4_bin/**/")) {
+            assertThrows("MYSQL-COLLATION-ERROR", \db.setOption(), ("collation", bad), sprintf("%y", bad));
+        }
+        assertEq("utf8mb4_bin", db.selectRow("select @@collation_connection as c").c);
+
+        # an invalid collation given with the connection options fails the connection and runs no SQL
+        Datasource bad_ds(connstr);
+        bad_ds.setOption("collation", injected);
+        assertThrows("MYSQL-COLLATION-ERROR", \bad_ds.open());
     }
 
     createDataModel(Datasource db) {
