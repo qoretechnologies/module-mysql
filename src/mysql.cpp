@@ -1192,7 +1192,27 @@ private:
 }
 #endif
 
+// a collation name is a MySQL identifier of letters, digits and underscores (ex: utf8mb4_unicode_ci); any other
+// value is rejected before it is used (qore#8577)
+static bool mysql_valid_collation_name(const char* collation_str) {
+    if (!*collation_str) {
+        return false;
+    }
+    for (const char* p = collation_str; *p; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collation_str, ExceptionSink* xsink) {
+    if (!mysql_valid_collation_name(collation_str)) {
+        xsink->raiseException("MYSQL-COLLATION-ERROR", "invalid collation name in the \"collation\" option; a "
+            "collation name may contain only ASCII letters, digits and underscores");
+        return -1;
+    }
     QoreStringMaker sql("set collation_connection = '%s'", collation_str);
     if (mysql_query(db, sql.c_str())) {
         MysqlDiagnostic(ds, db).raise(xsink, "MYSQL-COLLATION-ERROR");

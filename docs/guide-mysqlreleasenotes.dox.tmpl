@@ -40,6 +40,9 @@
     - fixed \c SQLStatement::describe() running a statement that was not run yet and leaving its result set unread on
       the connection, so that the next command on the connection, such as a rollback, failed with "Commands out of
       sync"; the result columns of a prepared statement are now described from its metadata without running it
+    - the \c "collation" option is now validated as a collation name (ASCII letters, digits and underscores) before
+      it is used; any other value raises \c MYSQL-COLLATION-ERROR (see @ref mysqloptionsguide)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8577">qore#8577</a>)
     - added the \c alterr, \c alterr_code, and \c alterr_diag keys to the argument hash of every
       exception raised for a MySQL error, so that errors such as a deadlock can be classified from
       machine-readable codes; see @ref mysqlerrorinfoguide
