@@ -444,6 +444,17 @@ public:
         if (wasInTransaction(ds))
             xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR", "connection to MySQL database server lost while in a transaction; transaction has been lost");
 
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
+        // (qore#8669); a refused reconnect makes no connection, and the next use of the datasource reopens it
+        // through Datasource::open(), which checks it again
+        if (qore_dbi_check_reconnect(ds, xsink)) {
+            // note: closes the connection and deletes this object; no member may be used after it
+            ds->connectionAborted();
+            return -1;
+        }
+#endif
+
         MYSQL *new_db = qore_mysql_init(ds, xsink);
         if (!new_db) {
             ds->connectionAborted();
@@ -453,7 +464,7 @@ public:
             return -1;
         }
 
-        printd(5, "mysql datasource %08p reconnected after timeout\n", ds);
+        printd(5, "mysql datasource %p reconnected after its connection was lost\n", ds);
         mysql_close(db);
         db = new_db;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
