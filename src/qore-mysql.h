@@ -461,6 +461,8 @@ public:
             return -1;
         }
         if (!collation.empty() && mysql_set_collation(*ds, new_db, collation.c_str(), xsink)) {
+            // the new connection is not used: it is closed, and the lost one is left for the next use to reconnect
+            mysql_close(new_db);
             return -1;
         }
 
