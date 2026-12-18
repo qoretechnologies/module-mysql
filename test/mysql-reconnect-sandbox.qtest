@@ -1,0 +1,258 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+# test-platform: macos - sandbox network and filesystem policy of the MySQL client's own reconnect after a server-side KILL
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires mysql
+%exec-class MysqlReconnectSandboxTest
+
+#! The driver's own reconnect is checked against the sandbox as an open of the connection is (qore#8669)
+/** The driver reconnects a connection that the server closed when it prepares a statement; it first calls
+    qore_dbi_check_reconnect(), which decides the reconnect with the policies in force at the time: the raw datasource
+    policy of the sandbox of the code that chose the target, and its network and filesystem policy against the
+    destination checked when the connection was opened.  A refused reconnect makes no connection, raises the denial
+    and aborts the connection, so that the next use reopens it through Datasource::open(), which checks it again.
+
+    The connection is dropped with \c KILL from a second, unrestricted connection; the first operation afterwards
+    fails with the lost connection, and the next one, which reconnects, is checked.  The datasources are opened by code
+    that a sandbox governs and returned to the test, which then tightens the policy of the sandbox in place.
+
+    Needs a MySQL or MariaDB server (\c QORE_DB_CONNSTR_MYSQL) and a Qore that checks DBI connections against the
+    sandbox; the test skips otherwise.
+*/
+class MysqlReconnectSandboxTest inherits QUnit::Test {
+    public {
+        const ConnIdSql = "select connection_id() as id";
+    }
+
+    private {
+        *string connstr;
+
+        #! the unrestricted connection that kills the connections of the cases
+        Datasource ctl;
+    }
+
+    constructor() : QUnit::Test("MysqlReconnectSandboxTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_MYSQL ?? shift ARGV;
+        addTestCase("a reconnect that the sandbox still allows", \testAllowed());
+        addTestCase("a reconnect to a destination that the tightened policy denies", \testDenied());
+        addTestCase("a reconnect of a prepared statement that the tightened policy denies", \testStatementDenied());
+        addTestCase("a reconnect after the raw datasource policy was revoked", \testRawPolicyRevoked());
+        addTestCase("a connection opened without checked destinations", \testUncheckedAtOpen());
+        addTestCase("a connection that no sandbox restricts", \testUnrestricted());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        if (!connstr.val()) {
+            return;
+        }
+        try {
+            ctl = new Datasource(cast<string>(connstr));
+            if (ctl.getDriverName() != "mysql") {
+                remove ctl;
+                return;
+            }
+            ctl.setAutoCommit(True);
+            ctl.open();
+        } catch (hash<ExceptionInfo> ex) {
+            remove ctl;
+        }
+    }
+
+    globalTearDown() {
+        if (ctl) {
+            ctl.close();
+        }
+    }
+
+    setUp() {
+        if (!connstr.val()) {
+            testSkip("no MySQL connection; set QORE_DB_CONNSTR_MYSQL");
+        }
+        if (!ctl) {
+            testSkip("no MySQL connection with the mysql driver; set QORE_DB_CONNSTR_MYSQL");
+        }
+        if (!haveDbiSandboxCheck()) {
+            testSkip("this Qore does not check DBI connections against the sandbox");
+        }
+    }
+
+    #! returns True if Qore checks DBI connections against the sandbox (qore#5747) and has the raw datasource policy
+    static bool haveDbiSandboxCheck() {
+        Program p(PO_NEW_STYLE);
+        try {
+            p.parse("int sub f() { return DBI_CAP_LOCAL_ONLY; } sub g(SandboxManager sm) { "
+                "sm.setRawDatasourcePolicy(True); }", "check");
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    #! a sandbox that lets its code choose the target of a datasource and allows everything else
+    static SandboxManager allowing() {
+        SandboxManager sm();
+        MysqlReconnectSandboxTest::setRaw(sm, True);
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        return sm;
+    }
+
+    #! a sandbox like allowing() with a rule that denies a range where no destination of the test is (TEST-NET-3,
+    #! RFC 5737), so that it restricts the connection and its destination is checked at open
+    static SandboxManager restricting() {
+        SandboxManager sm = MysqlReconnectSandboxTest::allowing();
+        sm.addNetworkDeniedIPRange("203.0.113.0/24");
+        return sm;
+    }
+
+    #! sets the raw datasource policy of the sandbox (qore#8320)
+    static setRaw(SandboxManager sm, bool allow) {
+        # the policy is set through a Program, so that this test parses with a Qore that does not have it (it skips)
+        Program p(PO_NEW_STYLE);
+        p.parse("sub set(SandboxManager sm, bool allow) { sm.setRawDatasourcePolicy(allow); }", "raw");
+        p.callFunction("set", sm, allow);
+    }
+
+    #! denies every destination of the connection: TCP and UNIX socket destinations are not explicitly allowed
+    static denyAll(SandboxManager sm) {
+        sm.setNetworkDefaultPolicy(False);
+        sm.setFilesystemDefaultPolicy(False);
+    }
+
+    #! returns a datasource opened by code that the sandbox governs
+    Datasource open(SandboxManager sm) {
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse("Datasource sub open(string c) { Datasource ds(c); ds.setAutoCommit(True); ds.open(); return ds; }",
+            "sandboxed");
+        return p.callFunction("open", connstr);
+    }
+
+    #! returns the server's id of the connection of the datasource
+    static int connId(Datasource ds) {
+        return ds.selectRow(ConnIdSql).id;
+    }
+
+    #! kills the connection of the datasource from the unrestricted connection, and checks that the next operation
+    #! on it fails with the lost connection, so that the operation after it reconnects; returns the killed id
+    int drop(Datasource ds) {
+        int id = MysqlReconnectSandboxTest::connId(ds);
+        ctl.exec("kill %v", id);
+        # the server shuts the socket down before KILL returns: this operation reads the closed connection
+        string err = MysqlReconnectSandboxTest::error(sub () { MysqlReconnectSandboxTest::connId(ds); });
+        assertEq("DBI:MYSQL:STATEMENT-ERROR", err, "the first operation after KILL reads the lost connection");
+        return id;
+    }
+
+    #! returns the error raised by the code, or "NONE"
+    static string error(code c) {
+        try {
+            c();
+            return "NONE";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+    }
+
+    #! returns the connection id after the reconnect of the datasource, or the error that refused it
+    static auto reconnect(Datasource ds) {
+        try {
+            return MysqlReconnectSandboxTest::connId(ds);
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+    }
+
+    #! returns "opened", or the error of an open
+    static string reopen(Datasource ds) {
+        try {
+            ds.open();
+            return "opened";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+    }
+
+    testAllowed() {
+        Datasource ds = open(MysqlReconnectSandboxTest::restricting());
+        on_exit ds.close();
+        int id = drop(ds);
+        auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+        assertEq(Type::Int, new_id.type(), sprintf("reconnected: %y", new_id));
+        assertNeq(id, new_id, "a new connection");
+    }
+
+    testDenied() {
+        SandboxManager sm = MysqlReconnectSandboxTest::restricting();
+        Datasource ds = open(sm);
+        on_exit ds.close();
+        drop(ds);
+        MysqlReconnectSandboxTest::denyAll(sm);
+        auto rv = MysqlReconnectSandboxTest::reconnect(ds);
+        assertTrue(rv == "NETWORK-ACCESS-DENIED" || rv == "FILESYSTEM-ACCESS-DENIED",
+            sprintf("the reconnect is refused: %y", rv));
+        # the refused reconnect aborted the connection: the next use opens it again, which is checked again
+        assertEq(rv, MysqlReconnectSandboxTest::reopen(ds));
+    }
+
+    testStatementDenied() {
+        SandboxManager sm = MysqlReconnectSandboxTest::restricting();
+        Datasource ds = open(sm);
+        on_exit ds.close();
+        drop(ds);
+        MysqlReconnectSandboxTest::denyAll(sm);
+        # in autocommit mode, every action of the statement commits, which fails on the lost connection before the
+        # statement is prepared
+        ds.setAutoCommit(False);
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(ConnIdSql);
+        string err = MysqlReconnectSandboxTest::error(sub () { stmt.exec(); });
+        assertTrue(err == "NETWORK-ACCESS-DENIED" || err == "FILESYSTEM-ACCESS-DENIED",
+            sprintf("the reconnect is refused: %y", err));
+        assertEq(err, MysqlReconnectSandboxTest::reopen(ds));
+    }
+
+    testRawPolicyRevoked() {
+        SandboxManager sm = MysqlReconnectSandboxTest::restricting();
+        Datasource ds = open(sm);
+        on_exit ds.close();
+        drop(ds);
+        MysqlReconnectSandboxTest::setRaw(sm, False);
+        assertEq("DATASOURCE-ACCESS-DENIED", MysqlReconnectSandboxTest::reconnect(ds));
+        assertEq("DATASOURCE-ACCESS-DENIED", MysqlReconnectSandboxTest::reopen(ds));
+    }
+
+    testUncheckedAtOpen() {
+        # no restriction at open: no destination was checked
+        SandboxManager sm = MysqlReconnectSandboxTest::allowing();
+        Datasource ds = open(sm);
+        on_exit ds.close();
+        # a rule that does not deny the destination makes the sandbox restrict the connection
+        sm.addNetworkDeniedIPRange("203.0.113.0/24");
+        int id = drop(ds);
+        assertEq("NETWORK-ACCESS-DENIED", MysqlReconnectSandboxTest::reconnect(ds));
+        # the refused reconnect aborted the connection: the next use opens it again through Datasource::open(),
+        # which checks its destination, which the sandbox allows
+        auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+        assertEq(Type::Int, new_id.type(), sprintf("reopened: %y", new_id));
+        assertNeq(id, new_id, "a new connection");
+    }
+
+    testUnrestricted() {
+        Datasource ds(connstr);
+        ds.setAutoCommit(True);
+        ds.open();
+        on_exit ds.close();
+        int id = drop(ds);
+        auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+        assertEq(Type::Int, new_id.type(), sprintf("reconnected: %y", new_id));
+        assertNeq(id, new_id, "a new connection");
+    }
+}

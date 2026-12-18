@@ -349,6 +349,10 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
 }
 
 //! Returns a new client handle with the connection options of the datasource, or nullptr if an exception was raised
+/** @note the automatic reconnect of the client library (\c MYSQL_OPT_RECONNECT) is off by default and must stay off:
+    the library would connect again without the driver, so that the reconnect would not be checked against the
+    sandbox; the driver reconnects itself (QoreMysqlConnection::reconnect()) after checking it (qore#8669)
+*/
 static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
     MYSQL* db = mysql_init(NULL);
     if (!db) {
