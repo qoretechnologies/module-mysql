@@ -27,6 +27,14 @@ libtool: $(LIBTOOL_DEPS)
 	$(SHELL) ./config.status --recheck
 
 if COND_DOXYGEN
+
+# Doxygen 1.17 introduced graph batching. Render one graph per dot process to keep
+# graph_legend.svg reproducible with older Graphviz (qore#9535).
+DOXYGEN_DOT_BATCH = if version=$$("$(DOXYGEN_CMD)" --version 2>/dev/null); then \
+    printf '%s\n' "$$version" | $(AWK) -F. 'NR == 1 && $$1 ~ /^[[:space:]]*[0-9]/ && \
+        ($$1 + 0 > 1 || ($$1 + 0 == 1 && $$2 + 0 >= 17)) { print "DOT_BATCH_SIZE = 1" }' >> $@; \
+    fi
+
 DOX = mysql
 DOXYGEN_OUTPUT = docs/mysql/html
 
@@ -44,8 +52,9 @@ docs/mysql/html: $(DOXYFILES)
 docs/mainpage.dox: docs/mainpage.dox.tmpl
 	$(QDX) -d $< $@
 
-docs/doxyfile: docs/doxyfile.tmpl
+docs/doxyfile: docs/doxyfile.tmpl Makefile
 	sed -e s/__VERSION__/${VERSION}/ -e s:__USERMODDIR__:${usermoddir}: $< > $@
+	$(DOXYGEN_DOT_BATCH)
 
 docs/guide-mysqlreleasenotes.dox: docs/guide-mysqlreleasenotes.dox.tmpl
 	$(QDX) -d $< $@
