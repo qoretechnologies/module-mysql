@@ -1226,6 +1226,120 @@ int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collation_str, Ex
     return 0;
 }
 
+// Read leading keywords only on an execution error. Skip ordinary comments, not quoted SQL text.
+static std::string mysql_sql_word(const char*& sql) {
+    for (;;) {
+        sql += strspn(sql, " \t\r\n\f\v");
+        if (*sql == '#' || (!strncmp(sql, "--", 2) && isspace(static_cast<unsigned char>(sql[2])))) {
+            sql += strcspn(sql, "\r\n");
+        } else if (!strncmp(sql, "/*", 2)) {
+            const char* end = strstr(sql + 2, "*/");
+            if (!end) {
+                return {};
+            }
+            sql = end + 2;
+        } else {
+            break;
+        }
+    }
+    std::string word;
+    while (isalnum(static_cast<unsigned char>(*sql)) || *sql == '_') {
+        word += toupper(static_cast<unsigned char>(*sql++));
+    }
+    return word;
+}
+
+// A CTE can introduce either a query or a write. Ignore words inside the parenthesized
+// definitions. For syntax we cannot classify safely (including mode-dependent quoting),
+// return an unknown verb rather than assuming a read.
+static std::string mysql_with_verb(const char*& sql) {
+    unsigned depth = 0;
+    while (*sql) {
+        std::string word = mysql_sql_word(sql);
+        if (!word.empty()) {
+            if (!depth && (word == "SELECT" || word == "UPDATE" || word == "DELETE"
+                    || word == "INSERT" || word == "REPLACE")) {
+                return word;
+            }
+        } else if (*sql == '(') {
+            ++depth;
+            ++sql;
+        } else if (*sql == ')' && depth) {
+            --depth;
+            ++sql;
+        } else if (!*sql || strchr("'\"`;", *sql)) {
+            break;
+        } else {
+            ++sql;
+        }
+    }
+    return {};
+}
+
+static bool mysql_may_commit(const char* sql, unsigned status) {
+    // An executable comment can contain an entire statement or modify its meaning.
+    if (strstr(sql, "/*!") || strstr(sql, "/*M!")) {
+        return true;
+    }
+    std::string word = mysql_sql_word(sql);
+    if (word == "WITH") {
+        word = mysql_with_verb(sql);
+    }
+    if (word == "XA") {
+        return mysql_sql_word(sql) == "COMMIT";
+    }
+    if (word == "COMMIT" || word.empty()) {
+        return true;
+    }
+    if (word == "SELECT" || word == "SHOW" || word == "DESCRIBE" || word == "EXPLAIN"
+            || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "DO") {
+        return false;
+    }
+    if (word == "CREATE" || word == "DROP") {
+        return mysql_sql_word(sql) != "TEMPORARY";
+    }
+
+    // Use the last reply, captured before execution. An explicit transaction takes precedence
+    // over the server autocommit flag. Qore's own autocommit uses the driver's commit hook.
+    bool pending = status & SERVER_STATUS_IN_TRANS;
+    if (word == "SET") {
+        // Includes scoped, quoted and multi-assignment forms of SET autocommit.
+        while (pending && *sql) {
+            if (!strncasecmp(sql++, "autocommit", 10)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (word == "BEGIN" || (word == "START" && mysql_sql_word(sql) == "TRANSACTION")) {
+        return pending;
+    }
+    if (word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "REPLACE") {
+        return !pending && (status & SERVER_STATUS_AUTOCOMMIT);
+    }
+    // Other statements can commit implicitly (DDL, LOCK TABLES, engine-specific LOAD DATA)
+    // or run code that commits (CALL). A missing marker must not suggest they are safe to retry.
+    return true;
+}
+
+// A lost reply leaves the result unknown. CR_SERVER_GONE_ERROR means the request could not be sent.
+// Do not mark a server's refusal, a prepare error or an error before execution (qore#9796).
+static void mysql_raise_execution_error(const MysqlDiagnostic& diag, ExceptionSink* xsink, const char* id,
+        const char* sql, unsigned status) {
+    ReferenceHolder<QoreHashNode> arg(diag.arg(xsink), xsink);
+    bool lost_reply = diag.code == CR_SERVER_LOST;
+#ifdef CR_SERVER_LOST_EXTENDED
+    lost_reply |= diag.code == CR_SERVER_LOST_EXTENDED;
+#endif
+#ifdef CR_ERR_NET_READ
+    lost_reply |= diag.code == CR_ERR_NET_READ;
+#endif
+    if (lost_reply && mysql_may_commit(sql, status)) {
+        arg->setKeyValue("commit_outcome_unknown", true, xsink);
+    }
+    xsink->raiseExceptionArg(id, arg.release(), "%s", diag.text.c_str());
+}
+
 static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
 #ifdef HAVE_MYSQL_COMMIT
     check_init();
@@ -1241,7 +1355,7 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
 
     // calls mysql_commit() on the connection
     if (d_mysql->commit()) {
-        MysqlDiagnostic(*ds, d_mysql->db).raise(xsink, "DBI:MYSQL:COMMIT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(*ds, d_mysql->db), xsink, "DBI:MYSQL:COMMIT-ERROR", "COMMIT", 0);
         return -1;
     }
     return 0;
@@ -1887,8 +2001,9 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
         return -1;
     }
 
+    const unsigned status = mydata->db->server_status;
     if (mysql_stmt_execute(stmt)) {
-        MysqlDiagnostic(*ds, stmt).raise(xsink, "DBI:MYSQL:ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(*ds, stmt), xsink, "DBI:MYSQL:ERROR", str->getBuffer(), status);
         return -1;
     }
 
@@ -2877,8 +2992,10 @@ static QoreValue qore_mysql_do_sql(const QoreMysqlConnection& conn, const QoreSt
     if (!tqstr)
         return QoreValue();
 
+    const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
-        MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(conn.ds, conn.db), xsink, "DBI:MYSQL:SELECT-ERROR",
+            tqstr->getBuffer(), status);
         return QoreValue();
     }
 
@@ -2909,8 +3026,10 @@ static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, c
     if (!tqstr)
         return 0;
 
+    const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
-        MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(conn.ds, conn.db), xsink, "DBI:MYSQL:SELECT-ERROR",
+            tqstr->getBuffer(), status);
         return 0;
     }
 

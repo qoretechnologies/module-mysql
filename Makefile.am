@@ -12,6 +12,7 @@ EXTRA_DIST = COPYING.LGPL COPYING.GPL ChangeLog AUTHORS README \
 	patches/build-mariadb.sh \
 	patches/mariadb-aarch64-clobbers.patch \
 	patches/mariadb-infile-error-bounds.patch \
+	test/test_commit_outcome.py \
 	test/mariadb-async-context.py \
 	test/mysql-diagnostic.cpp \
 	test/mariadb-infile-error.c \

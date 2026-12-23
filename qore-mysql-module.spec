@@ -10,8 +10,8 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-mysql-module
-Version: 2.2
-Release: 3%{?dist}
+Version: 2.3
+Release: 1%{?dist}
 Summary: MySQL and MariaDB database driver for Qore
 License: LGPL-2.1-or-later
 URL: https://github.com/qoretechnologies/module-mysql
