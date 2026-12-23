@@ -31,13 +31,20 @@ Datasource ds(config);
 string insert = "insert into " + name + " values (1)";
 if (ENV.TEST_API == "auto") {
     ds.setAutoCommit(True);
-} else if (ENV.TEST_API == "server" || ENV.TEST_API == "server_raw") {
+} else if (ENV.TEST_API == "server" || ENV.TEST_API == "server_raw"
+        || ENV.TEST_API == "idle" || ENV.TEST_API == "explicit") {
     ds.execRaw("set autocommit = 1");
+    if (ENV.TEST_API == "explicit") {
+        ds.execRaw("start transaction");
+        ds.exec(insert);
+    }
 } else if (ENV.TEST_API != "insert") {
     ds.exec(insert);
 }
 try {
-    if (ENV.TEST_API == "ddl") {
+    if (ENV.TEST_API == "pending" || ENV.TEST_API == "idle" || ENV.TEST_API == "explicit") {
+        ds.execRaw(ENV.CUT_COMMAND);
+    } else if (ENV.TEST_API == "ddl") {
         ds.execRaw("alter table " + name + " add column added int");
     } else if (ENV.TEST_API == "server_raw") {
         ds.execRaw(insert);
@@ -151,7 +158,7 @@ printf("%s\n%d\n", config.host, config.port ?? 3306);
         host, port = endpoint.stdout.splitlines()
         cls.target = (host, int(port))
 
-    def check(self, cut, rows, command="COMMIT", api="dbi"):
+    def check(self, cut, rows, command="COMMIT", api="dbi", unknown=None):
         events = []
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -194,8 +201,42 @@ printf("%s\n%d\n", config.host, config.port ?? 3306);
             self.assertEqual("1213", code)
         else:
             self.assertIn(int(code), (2006, 2013, 2055, 5013, 5014))
-        unknown = api not in ("insert", "prepare") and command != "ROLLBACK" and cut != "refused"
+        if unknown is None:
+            unknown = api not in ("insert", "prepare") and command != "ROLLBACK" and cut != "refused"
         self.assertEqual("1" if unknown else "0", marker)
+
+    def test_pending_transaction(self):
+        for sql in ("SET AUTOCOMMIT=1", "SET SESSION AUTOCOMMIT = ON", "SET @@SESSION.AUTOCOMMIT=1",
+                    "START TRANSACTION", "BEGIN", "/*!40101 SET AUTOCOMMIT=1 */"):
+            with self.subTest(sql=sql):
+                self.check("after", 1, sql, "pending", True)
+        for sql in ("DO 1", "SAVEPOINT S", "SET SESSION SQL_NOTES=0", "ROLLBACK",
+                    "CREATE TEMPORARY TABLE PROBE (I INT)"):
+            with self.subTest(sql=sql):
+                self.check("after", 0, sql, "pending", False)
+        for sql in ("SELECT 1", "SHOW TABLES", "UPDATE T SET I=1", "DELETE FROM T", "REPLACE INTO T VALUES(1)",
+                    "WITH C AS (SELECT 1) SELECT * FROM C", "RELEASE SAVEPOINT S"):
+            with self.subTest(sql=sql):
+                self.check("before", 0, sql, "pending", False)
+
+    def test_conservative_classification(self):
+        for sql in ("CALL P()", "LOCK TABLES T WRITE", "LOAD DATA INFILE 'F' INTO TABLE T",
+                    "/*M! SET AUTOCOMMIT=1 */", "/* COMMENT */ BEGIN"):
+            with self.subTest(sql=sql):
+                self.check("before", 0, sql, "pending", True)
+        self.check("before", 0, "WITH C AS (SELECT 1) UPDATE T SET I=1", "idle", True)
+
+    def test_explicit_transaction_overrides_autocommit(self):
+        self.check("before", 0, "UPDATE T SET I=1", "explicit", False)
+        self.check("after", 1, "BEGIN", "explicit", True)
+
+    def test_idle_autocommit(self):
+        for sql in ("BEGIN", "START TRANSACTION", "DO 1", "SET AUTOCOMMIT=1"):
+            with self.subTest(sql=sql):
+                self.check("after", 0, sql, "idle", False)
+        for sql in ("SELECT 1", "SHOW TABLES", "WITH C AS (SELECT 1) SELECT * FROM C"):
+            with self.subTest(sql=sql):
+                self.check("before", 0, sql, "idle", False)
 
     def test_before_commit(self):
         self.check("before", 0)

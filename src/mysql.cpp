@@ -1249,26 +1249,77 @@ static std::string mysql_sql_word(const char*& sql) {
     return word;
 }
 
+// A CTE can introduce either a query or a write. Ignore words inside the parenthesized
+// definitions. For syntax we cannot classify safely (including mode-dependent quoting),
+// return an unknown verb rather than assuming a read.
+static std::string mysql_with_verb(const char*& sql) {
+    unsigned depth = 0;
+    while (*sql) {
+        std::string word = mysql_sql_word(sql);
+        if (!word.empty()) {
+            if (!depth && (word == "SELECT" || word == "UPDATE" || word == "DELETE"
+                    || word == "INSERT" || word == "REPLACE")) {
+                return word;
+            }
+        } else if (*sql == '(') {
+            ++depth;
+            ++sql;
+        } else if (*sql == ')' && depth) {
+            --depth;
+            ++sql;
+        } else if (!*sql || strchr("'\"`;", *sql)) {
+            break;
+        } else {
+            ++sql;
+        }
+    }
+    return {};
+}
+
 static bool mysql_may_commit(const char* sql, unsigned status) {
+    // An executable comment can contain an entire statement or modify its meaning.
+    if (strstr(sql, "/*!") || strstr(sql, "/*M!")) {
+        return true;
+    }
     std::string word = mysql_sql_word(sql);
+    if (word == "WITH") {
+        word = mysql_with_verb(sql);
+    }
     if (word == "XA") {
         return mysql_sql_word(sql) == "COMMIT";
     }
-    if (word == "COMMIT") {
+    if (word == "COMMIT" || word.empty()) {
         return true;
     }
-    // Ordinary DDL commits a pending transaction even when autocommit is off.
+    if (word == "SELECT" || word == "SHOW" || word == "DESCRIBE" || word == "EXPLAIN"
+            || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "DO") {
+        return false;
+    }
     if (word == "CREATE" || word == "DROP") {
         return mysql_sql_word(sql) != "TEMPORARY";
     }
-    if (word == "ALTER" || word == "RENAME" || word == "TRUNCATE") {
-        return true;
+
+    // Use the last reply, captured before execution. An explicit transaction takes precedence
+    // over the server autocommit flag. Qore's own autocommit uses the driver's commit hook.
+    bool pending = status & SERVER_STATUS_IN_TRANS;
+    if (word == "SET") {
+        // Includes scoped, quoted and multi-assignment forms of SET autocommit.
+        while (pending && *sql) {
+            if (!strncasecmp(sql++, "autocommit", 10)) {
+                return true;
+            }
+        }
+        return false;
     }
-    // The Qore autocommit option uses the driver's commit hook. This is the server's own mode,
-    // captured before the call, since the connection may have been cleared on return.
-    return (status & SERVER_STATUS_AUTOCOMMIT) && !(status & SERVER_STATUS_IN_TRANS)
-        && word != "SELECT" && word != "SHOW" && word != "DESCRIBE" && word != "EXPLAIN"
-        && word != "ROLLBACK" && word != "SAVEPOINT" && word != "RELEASE";
+    if (word == "BEGIN" || (word == "START" && mysql_sql_word(sql) == "TRANSACTION")) {
+        return pending;
+    }
+    if (word == "INSERT" || word == "UPDATE" || word == "DELETE" || word == "REPLACE") {
+        return !pending && (status & SERVER_STATUS_AUTOCOMMIT);
+    }
+    // Other statements can commit implicitly (DDL, LOCK TABLES, engine-specific LOAD DATA)
+    // or run code that commits (CALL). A missing marker must not suggest they are safe to retry.
+    return true;
 }
 
 // A lost reply leaves the result unknown. CR_SERVER_GONE_ERROR means the request could not be sent.

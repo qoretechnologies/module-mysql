@@ -22,14 +22,22 @@
     and to SQL \c COMMIT through exec(), execRaw() and SQLStatement. It also covers SQL \c XA
     \c COMMIT. Use the transaction identifier to reconcile an XA branch with the transaction manager.
 
-    The driver normally turns off server autocommit. If the session enables it, the driver checks the
-    server status before executing a statement outside an explicit transaction. A lost reply can then
-    mean that the statement committed on its own. The driver also recognizes common DDL statements
-    that implicitly commit (CREATE, DROP, ALTER, RENAME and TRUNCATE, except CREATE TEMPORARY TABLE
-    and DROP TEMPORARY TABLE).
+    The driver normally disables server autocommit. The last server response indicates whether a
+    transaction is open, including an explicit transaction started while server autocommit is enabled.
+    The table shows when the driver sets the key after losing a reply.
 
-    A server rejection, a failed prepare and loss during rollback do not set the key. Classification
-    uses the leading SQL keywords. It cannot infer commits hidden in stored routines or executable
-    comments, or changes made by functions in a SELECT. Absence of the key alone does not guarantee
-    that arbitrary SQL can be repeated.
+    |!Statement|!Open transaction|!Idle with server autocommit|!Idle without server autocommit
+    |COMMIT or XA COMMIT|Yes|Yes|Yes
+    |BEGIN, START TRANSACTION, SET autocommit|Yes|No|No
+    |INSERT, UPDATE, DELETE, REPLACE|No|Yes|No
+    |SELECT, SHOW, DESCRIBE, EXPLAIN, DO, other SET|No|No|No
+    |ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT, other XA operations|No|No|No
+    |CREATE TEMPORARY TABLE, DROP TEMPORARY TABLE|No|No|No
+    |Other statements, including DDL, CALL, LOCK TABLES and LOAD DATA|Yes|Yes|Yes
+
+    A server rejection or a failed prepare does not set the key. Classification uses leading SQL
+    keywords and looks past ordinary comments and simple common table expressions. Executable
+    comments and unrecognized statements get the key conservatively. A SET statement mentioning
+    autocommit can set the key even when it leaves the setting unchanged. The driver cannot infer
+    changes made by functions in a SELECT. Check the effects of arbitrary SQL before retrying it.
 */
