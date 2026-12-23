@@ -78,8 +78,8 @@
 
     For such a connection:
     - a user name is required; without one, \c DBI:MYSQL:OPTION-ERROR is raised before a login is sent
-    - the host must be a host name or an address: with a \c ';', \c '=' or \c '/' in it, which the client library can
-      read as settings or as a path, \c DBI:MYSQL:OPTION-ERROR is raised
+    - the host must be a host name or an address: with a \c '/' in it, which the client library can read as a path,
+      \c DBI:MYSQL:OPTION-ERROR is raised (for other characters, see @ref mysql_host_name)
     - the connection is always made by TCP: without a host to \c 127.0.0.1, and also for the host \c localhost, so
       that the server cannot accept the system user of the process, which it reads from a UNIX socket, as the login.
       The server must listen on that address; otherwise the connection fails with the error of the client library.
@@ -111,6 +111,12 @@ Datasource ds("mysql:app/pass@orders%db.internal:3306{no-process-defaults=True}"
     plugins and TLS remain settings of the process.
 
     @since mysql driver 2.4
+
+    @section mysql_host_name Host name
+
+    A host name that contains a semicolon, an equals sign, or a control character is refused with
+    \c DBI:MYSQL:HOST-ERROR before the client library is called.  This applies to every connection, with or without a
+    sandbox, and with every client library.
 
     @section mysql_connect_timeout Connection establishment
 

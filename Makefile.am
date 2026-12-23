@@ -2,7 +2,8 @@ AUTOMAKE_OPTIONS = foreign
 
 SUBDIRS = src
 
-noinst_HEADERS = src/MysqlRedact.h \
+noinst_HEADERS = src/MysqlHost.h \
+	src/MysqlRedact.h \
 	src/MysqlProcessDefaults.h \
 	src/qore-mysql.h \
 	src/qore-mysql-module.h
@@ -16,6 +17,8 @@ EXTRA_DIST = COPYING.LGPL COPYING.GPL ChangeLog AUTHORS README \
 	test/test_commit_outcome.py \
 	test/mariadb-async-context.py \
 	test/mysql-diagnostic.cpp \
+	test/mysql-host.cpp \
+	test/mysql-host.qtest \
 	test/mariadb-infile-error.c \
 	test/connection-setup.qtest \
 	test/mysql.qtest \

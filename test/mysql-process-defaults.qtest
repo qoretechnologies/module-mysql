@@ -453,7 +453,12 @@ sub open_string(string str, *string text) {
 
     #! the client library must not read settings from the host name when the option is set
     hostTest() {
-        foreach string host in ("127.0.0.1;x", "x=127.0.0.1", "x://127.0.0.1", tmp.path + "/x.sock") {
+        # refused for every connection
+        foreach string host in ("127.0.0.1;x", "x=127.0.0.1") {
+            Datasource ds(getConfig("trusted, option True", {"user": User, "host": host}, 1));
+            assertThrows("DBI:MYSQL:HOST-ERROR", "cannot contain", \ds.open());
+        }
+        foreach string host in ("x://127.0.0.1", tmp.path + "/x.sock") {
             Datasource ds(getConfig("trusted, option True", {"user": User, "host": host}, 1));
             assertThrows("DBI:MYSQL:OPTION-ERROR", "without settings", \ds.open());
         }

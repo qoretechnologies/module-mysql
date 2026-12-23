@@ -413,6 +413,23 @@ static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
     return db;
 }
 
+//! Refuses a host that the client library could read as something else than a host
+/** The host is not repeated in the error, as such a string can contain a password.
+
+    @return 0 if the host can be used, -1 if an exception was raised
+*/
+static int mysql_check_host(const Datasource* ds, ExceptionSink* xsink) {
+    const char* host = ds->getHostName();
+    const char* invalid = mysql_find_invalid_host_char(host);
+    if (!invalid) {
+        return 0;
+    }
+    xsink->raiseException("DBI:MYSQL:HOST-ERROR", "the host name of the MySQL connection contains the character 0x%02x "
+        "at byte offset %d; a host name cannot contain a semicolon, an equals sign, or a control character",
+        static_cast<unsigned int>(static_cast<unsigned char>(*invalid)), static_cast<int>(invalid - host));
+    return -1;
+}
+
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS
 //! the UNIX socket that the client library connects to for a connection without a host or with \c localhost
 static std::string mysql_default_unix_socket;
@@ -459,6 +476,9 @@ static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xs
         "checked against the sandbox");
     return nullptr;
 #endif
+    if (mysql_check_host(ds, xsink)) {
+        return nullptr;
+    }
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
     const char* host = ds->getHostName();
     bool is_socket;
@@ -625,6 +645,11 @@ MYSQL* qore_mysql_init(Datasource* ds, ExceptionSink* xsink) {
     if (!ds->getDBName()) {
         xsink->raiseException("DATASOURCE-MISSING-DBNAME", "Datasource has an empty dbname parameter");
         return 0;
+    }
+
+    // every connection of the driver is made here, also when it reconnects
+    if (mysql_check_host(ds, xsink)) {
+        return nullptr;
     }
 
     if (ds->getDBEncoding()) {

@@ -18,6 +18,7 @@
     - \c SQLStatement::describe() returns an empty hash for a statement without result columns, as with the other
       drivers, instead of raising \c DBI:MYSQL-DESCRIBE-ERROR (see @ref mysqlcapabilitiesguide)
       (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
+    - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
 
     @section mysql2_3 mysql Driver Version 2.3
     - a lost reply to a commit sets \c commit_outcome_unknown in the exception argument
