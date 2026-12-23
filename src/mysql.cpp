@@ -1226,6 +1226,69 @@ int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collation_str, Ex
     return 0;
 }
 
+// Read leading keywords only on an execution error. Skip ordinary comments, not quoted SQL text.
+static std::string mysql_sql_word(const char*& sql) {
+    for (;;) {
+        sql += strspn(sql, " \t\r\n\f\v");
+        if (*sql == '#' || (!strncmp(sql, "--", 2) && isspace(static_cast<unsigned char>(sql[2])))) {
+            sql += strcspn(sql, "\r\n");
+        } else if (!strncmp(sql, "/*", 2)) {
+            const char* end = strstr(sql + 2, "*/");
+            if (!end) {
+                return {};
+            }
+            sql = end + 2;
+        } else {
+            break;
+        }
+    }
+    std::string word;
+    while (isalnum(static_cast<unsigned char>(*sql)) || *sql == '_') {
+        word += toupper(static_cast<unsigned char>(*sql++));
+    }
+    return word;
+}
+
+static bool mysql_may_commit(const char* sql, unsigned status) {
+    std::string word = mysql_sql_word(sql);
+    if (word == "XA") {
+        return mysql_sql_word(sql) == "COMMIT";
+    }
+    if (word == "COMMIT") {
+        return true;
+    }
+    // Ordinary DDL commits a pending transaction even when autocommit is off.
+    if (word == "CREATE" || word == "DROP") {
+        return mysql_sql_word(sql) != "TEMPORARY";
+    }
+    if (word == "ALTER" || word == "RENAME" || word == "TRUNCATE") {
+        return true;
+    }
+    // The Qore autocommit option uses the driver's commit hook. This is the server's own mode,
+    // captured before the call, since the connection may have been cleared on return.
+    return (status & SERVER_STATUS_AUTOCOMMIT) && !(status & SERVER_STATUS_IN_TRANS)
+        && word != "SELECT" && word != "SHOW" && word != "DESCRIBE" && word != "EXPLAIN"
+        && word != "ROLLBACK" && word != "SAVEPOINT" && word != "RELEASE";
+}
+
+// A lost reply leaves the result unknown. CR_SERVER_GONE_ERROR means the request could not be sent.
+// Do not mark a server's refusal, a prepare error or an error before execution (qore#9796).
+static void mysql_raise_execution_error(const MysqlDiagnostic& diag, ExceptionSink* xsink, const char* id,
+        const char* sql, unsigned status) {
+    ReferenceHolder<QoreHashNode> arg(diag.arg(xsink), xsink);
+    bool lost_reply = diag.code == CR_SERVER_LOST;
+#ifdef CR_SERVER_LOST_EXTENDED
+    lost_reply |= diag.code == CR_SERVER_LOST_EXTENDED;
+#endif
+#ifdef CR_ERR_NET_READ
+    lost_reply |= diag.code == CR_ERR_NET_READ;
+#endif
+    if (lost_reply && mysql_may_commit(sql, status)) {
+        arg->setKeyValue("commit_outcome_unknown", true, xsink);
+    }
+    xsink->raiseExceptionArg(id, arg.release(), "%s", diag.text.c_str());
+}
+
 static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
 #ifdef HAVE_MYSQL_COMMIT
     check_init();
@@ -1241,7 +1304,7 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
 
     // calls mysql_commit() on the connection
     if (d_mysql->commit()) {
-        MysqlDiagnostic(*ds, d_mysql->db).raise(xsink, "DBI:MYSQL:COMMIT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(*ds, d_mysql->db), xsink, "DBI:MYSQL:COMMIT-ERROR", "COMMIT", 0);
         return -1;
     }
     return 0;
@@ -1887,8 +1950,9 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
         return -1;
     }
 
+    const unsigned status = mydata->db->server_status;
     if (mysql_stmt_execute(stmt)) {
-        MysqlDiagnostic(*ds, stmt).raise(xsink, "DBI:MYSQL:ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(*ds, stmt), xsink, "DBI:MYSQL:ERROR", str->getBuffer(), status);
         return -1;
     }
 
@@ -2877,8 +2941,10 @@ static QoreValue qore_mysql_do_sql(const QoreMysqlConnection& conn, const QoreSt
     if (!tqstr)
         return QoreValue();
 
+    const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
-        MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(conn.ds, conn.db), xsink, "DBI:MYSQL:SELECT-ERROR",
+            tqstr->getBuffer(), status);
         return QoreValue();
     }
 
@@ -2909,8 +2975,10 @@ static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, c
     if (!tqstr)
         return 0;
 
+    const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
-        MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+        mysql_raise_execution_error(MysqlDiagnostic(conn.ds, conn.db), xsink, "DBI:MYSQL:SELECT-ERROR",
+            tqstr->getBuffer(), status);
         return 0;
     }
 

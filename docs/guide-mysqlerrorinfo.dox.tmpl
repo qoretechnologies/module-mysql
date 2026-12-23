@@ -13,6 +13,8 @@
     |\c alterr_code|<tt>Type::Int</tt>|the MySQL-specific error number (for example, \c 1213 for \c ER_LOCK_DEADLOCK)
     |\c alterr_diag|<tt>Type::String</tt>|the diagnostic text for the error, with connection values masked
 
+    For the additional key \c commit_outcome_unknown see @ref mysql_commit_outcome.
+
     All three keys are always present, so that they can be read without testing for their presence
     first. The description and \c alterr_diag replace whole occurrences of the configured user and database names
     with \c ****, ignoring ASCII case. As in the Oracle driver, an exact password is masked when it is at least

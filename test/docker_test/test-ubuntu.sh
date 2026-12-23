@@ -77,6 +77,7 @@ if [ ${db_ready} -eq 0 ]; then
     exit 1
 fi
 
+gosu qore:qore python3 test/test_commit_outcome.py -v
 for test in test/*.qtest; do
     gosu qore:qore qore -b --enable-debug "$test" -vv
 done
