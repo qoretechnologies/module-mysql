@@ -40,6 +40,7 @@
 #include <utility>
 #endif
 #include "qore-mysql-module.h"
+#include "MysqlProcessDefaults.h"
 
 #include <errmsg.h>
 
@@ -93,8 +94,8 @@ extern "C" DLLEXPORT void mysql_qore_module_desc(QoreModuleInfo& mod_info) {
 // driver capabilities
 static int mysql_caps = DBI_CAP_NONE
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-   // the driver declares the options that choose the connection target: none of its options does, so the setters of
-   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // the driver declares the options that choose the connection: only no-process-defaults does, so the setters of its
+   // other options are not counted as code that chose the connection in the sandbox checks of the Qore library
    // (qore#8346)
    | DBI_CAP_DESTINATION_OPTIONS
 #endif
@@ -326,6 +327,16 @@ static bool mysql_finish_connect_operation(MYSQL* db, int status, Resume resume,
 
 static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* host, unsigned int port,
         const char* unix_socket, ExceptionSink* xsink) {
+    bool host_values;
+    if (qore_mysql_check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_mysql_restrict_login(db, ds, xsink))) {
+        return nullptr;
+    }
+    // without a password, the client library uses the one in the environment of the process
+    const char* password = ds->getPassword();
+    if (!password && !host_values) {
+        password = "";
+    }
 #if defined(HAVE_MYSQL_REAL_CONNECT_START) && defined(_QORE_HAS_CANCELLABLE_POLL)
     if (mysql_options(db, MYSQL_OPT_NONBLOCK, nullptr)) {
         xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not enable nonblocking connection: %s",
@@ -333,7 +344,7 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
         return nullptr;
     }
     MYSQL* result = nullptr;
-    int status = mysql_real_connect_start(&result, db, host, ds->getUsername(), ds->getPassword(),
+    int status = mysql_real_connect_start(&result, db, host, ds->getUsername(), password,
         ds->getDBName(), port, unix_socket, CLIENT_FOUND_ROWS);
     if (!mysql_finish_connect_operation(db, status, [&](int ready) {
             return mysql_real_connect_cont(&result, db, ready);
@@ -342,7 +353,7 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
     }
     return result;
 #else
-    MYSQL* result = mysql_real_connect(db, host, ds->getUsername(), ds->getPassword(),
+    MYSQL* result = mysql_real_connect(db, host, ds->getUsername(), password,
         ds->getDBName(), port, unix_socket, CLIENT_FOUND_ROWS);
     return qore_check_cancel(xsink, "connecting to the MySQL server") ? nullptr : result;
 #endif
@@ -3325,15 +3336,19 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     methods.add(QDBI_METHOD_OPT_SET, mysql_opt_set);
     methods.add(QDBI_METHOD_OPT_GET, mysql_opt_get);
 
-    // the options choose nothing (no connection target, no credential): with a Qore library that has destination
-    // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
-    // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
-    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+    // with a Qore library that has destination options, all options are registered with option flags, as the driver
+    // declares DBI_CAP_DESTINATION_OPTIONS (qore#8346); none of them is a credential (QDBI_OPT_SENSITIVE), and all
+    // except no-process-defaults choose nothing
+    auto register_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type, bool destination) {
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-        methods.registerOption(name, desc, type, 0);
+        methods.registerOption(name, desc, type, destination ? QDBI_OPT_DESTINATION : 0);
 #else
         methods.registerOption(name, desc, type);
 #endif
+    };
+    auto register_plain_option = [&register_option](const char* name, const char* desc,
+            const QoreTypeInfo* type = nullptr) {
+        register_option(name, desc, type, false);
     };
     register_plain_option(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
     register_plain_option(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
@@ -3342,6 +3357,10 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     register_plain_option(MYSQL_OPT_COLLATION, "set the client-side collation value for the connection", stringTypeInfo);
     register_plain_option(QORE_MYSQL_OPT_CONNECT_TIMEOUT, "connection timeout in seconds; 0 uses the native "
         "client default; applies when opening or reconnecting", bigIntTypeInfo);
+    // a login of the process is a part of what the code that configured the connection chooses
+    register_option(QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the login uses only the user name and password given "
+        "in the datasource and none of the process, as the login of a connection that code in a sandbox has configured "
+        "does in every case; applies when opening or reconnecting", boolTypeInfo, true);
 
     // register database functions with DBI subsystem
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS

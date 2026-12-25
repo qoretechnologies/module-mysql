@@ -55,6 +55,25 @@ typedef bool my_bool;
 
 #define MYSQL_OPT_COLLATION "collation"
 #define QORE_MYSQL_OPT_CONNECT_TIMEOUT "connect-timeout"
+#define QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
+
+//! Returns true if the options of a datasource ask for a login without any value of the process
+/** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
+    than once in different spellings, one true value is enough.
+
+    @param opts the options of the datasource; can be nullptr
+*/
+static inline bool qore_mysql_wants_no_process_defaults(const QoreHashNode* opts) {
+    if (opts) {
+        ConstHashIterator hi(opts);
+        while (hi.next()) {
+            if (!strcasecmp(hi.getKey(), QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS) && hi.get().getAsBool()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 class QoreMysqlConnection;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -412,6 +431,8 @@ public:
     int numeric_support;
     std::string collation;
     unsigned int connect_timeout = 0;
+    //! the login uses no value of the process; applies when opening or reconnecting
+    bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
     QoreMysqlBulkLoadState* bulk_load;
 #endif
@@ -516,6 +537,10 @@ public:
         if (!strcasecmp(opt, QORE_MYSQL_OPT_CONNECT_TIMEOUT)) {
             return qore_mysql_connect_timeout(val, connect_timeout, xsink);
         }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            no_process_defaults = val.getAsBool();
+            return 0;
+        }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
             return 0;
@@ -559,6 +584,9 @@ public:
     DLLLOCAL QoreValue getOption(const char* opt) {
         if (!strcasecmp(opt, QORE_MYSQL_OPT_CONNECT_TIMEOUT)) {
             return static_cast<int64>(connect_timeout);
+        }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            return no_process_defaults;
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT))
             return numeric_support == OPT_NUM_OPTIMAL;

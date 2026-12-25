@@ -1,0 +1,372 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+# The client library completes a login with the password in the environment of the process and the name of the system
+# user; a connection that restricted code has configured, or that has the no-process-defaults option, has only the
+# values of its datasource.  The driver connects to a listener of this test, which records the login that arrives: no
+# server and no login of the environment is used.
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires FsUtil
+%requires mysql
+%exec-class MysqlProcessDefaultsTest
+
+#! A listener that starts the login of the MySQL protocol, records the login that arrives and refuses it
+class LoginListener {
+    public {
+        int port;
+
+        #! the random data of the server; the client combines the password with it
+        const Scramble = "abcdefghijklmnopqrst";
+    }
+
+    private {
+        const Timeout = 20s;
+        const NativePassword = "mysql_native_password";
+        # long password, found rows, long flag, connect with DB, protocol 4.1, transactions, secure connection
+        const CapabilitiesLow = 0xa20f;
+        # login methods in plugins
+        const CapabilitiesHigh = 0x0008;
+
+        Socket listener();
+        Counter running(1);
+        bool stopped = False;
+        #! the login method that the server asks for after the first answer
+        *string method;
+        Mutex lck();
+        list<hash<auto>> logins = ();
+    }
+
+    constructor(*string method) {
+        self.method = method;
+        listener.bindINET("127.0.0.1", 0, True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        background run();
+    }
+
+    #! ends the listener and returns the logins that arrived
+    list<hash<auto>> stop() {
+        stopped = True;
+        {
+            # the thread waits for a connection
+            Socket s();
+            s.connectINET("127.0.0.1", port, Timeout);
+            s.close();
+        }
+        running.waitForZero();
+        return logins;
+    }
+
+    private run() {
+        on_exit running.dec();
+        while (True) {
+            Socket s = listener.accept();
+            if (stopped) {
+                return;
+            }
+            hash<auto> login;
+            try {
+                serve(s, \login);
+            } catch (hash<ExceptionInfo> ex) {
+                login.error = ex.err;
+            }
+            AutoLock al(lck);
+            logins += login;
+        }
+    }
+
+    private static sendPacket(Socket s, int seq, binary data) {
+        s.sendi1(data.size() & 0xff, Timeout);
+        s.sendi2LSB(data.size() >> 8, Timeout);
+        s.sendi1(seq, Timeout);
+        s.send(data, Timeout);
+    }
+
+    #! returns the data of a packet and its number
+    private static binary getPacket(Socket s, reference<int> seq) {
+        int len = s.recvu1(Timeout);
+        len |= s.recvu2LSB(Timeout) << 8;
+        seq = s.recvu1(Timeout);
+        return len ? s.recvBinary(len, Timeout) : binary();
+    }
+
+    #! returns the string that ends with a zero byte at the given place, which is set to the one after it
+    private static string getString(binary b, reference<int> pos) {
+        int start = pos;
+        while (b[pos]) {
+            ++pos;
+        }
+        string rv = pos > start ? b.substr(start, pos - start).toString("UTF-8") : "";
+        ++pos;
+        return rv;
+    }
+
+    private serve(Socket s, reference<hash<auto>> login) {
+        # the greeting: version 10, name, thread, random data, capabilities, character set, status
+        binary data = <0a> + binary("8.0.0-test") + <0001000000> + binary(Scramble.substr(0, 8)) + <00>;
+        data += parse_hex_string(sprintf("%02x%02x", CapabilitiesLow & 0xff, CapabilitiesLow >> 8)) + <21> + <0200>;
+        data += parse_hex_string(sprintf("%02x%02x", CapabilitiesHigh & 0xff, CapabilitiesHigh >> 8)) + <15>;
+        data += <00000000000000000000> + binary(Scramble.substr(8)) + <00> + binary(NativePassword) + <00>;
+        sendPacket(s, 0, data);
+
+        # the answer: capabilities, packet size, character set and 23 bytes come before the user name
+        int seq;
+        binary answer = getPacket(s, \seq);
+        int pos = 32;
+        login.user = getString(answer, \pos);
+        int len = answer[pos++];
+        login.password = len ? answer.substr(pos, len) : binary();
+
+        if (method) {
+            # ask for another login method, with random data or a question that is to be answered with the password
+            sendPacket(s, seq + 1, <fe> + binary(method) + <00>
+                + (method == NativePassword ? binary(Scramble) + <00> : <05> + binary("Password: ")));
+            login.method_answer = getPacket(s, \seq);
+        }
+
+        # "access denied"
+        sendPacket(s, seq + 1, <ff> + <1504> + binary("#28000refused by the test"));
+    }
+
+    #! returns what the client sends for a password
+    static binary getScrambled(string password) {
+        if (!password) {
+            return binary();
+        }
+        binary hash1 = SHA1_bin(password);
+        binary hash2 = SHA1_bin(binary(Scramble) + SHA1_bin(hash1));
+        string hex = "";
+        for (int i = 0; i < hash1.size(); ++i) {
+            hex += sprintf("%02x", hash1[i] ^ hash2[i]);
+        }
+        return parse_hex_string(hex);
+    }
+}
+
+class MysqlProcessDefaultsTest inherits QUnit::Test {
+    private {
+        const Option = "no-process-defaults";
+        const User = "invented-user";
+        const Password = "invented-password";
+        const EnvPassword = "invented-password-of-the-process";
+
+        const Source = "%modern
+nothing sub set_host(Datasource ds) {
+    ds.setHostName(\"127.0.0.1\");
+}
+
+nothing sub set_option(Datasource ds, bool value) {
+    ds.setOption(\"no-process-defaults\", value);
+}
+
+nothing sub open(Datasource ds) {
+    ds.open();
+}
+";
+
+        #! a library module that creates a datasource from the values of its caller
+        const ModuleSource = "%modern
+module mysqltestcreator {
+    version = \"1.0\";
+    desc = \"creates a datasource\";
+    author = \"Qore Technologies\";
+    url = \"https://qore.org\";
+}
+
+public Datasource sub create_datasource(hash<auto> conf) {
+    return new Datasource(conf);
+}
+";
+
+        const ModuleCallerSource = "%modern
+Datasource sub create(hash<auto> conf) {
+    return create_datasource(conf);
+}
+";
+
+        #! the ways to configure a connection: if the values of the process are used
+        const Ways = {
+            "trusted": True,
+            "trusted, opened by restricted code": True,
+            "restricted, no external information": False,
+            "restricted, no filesystem": False,
+            "sandboxed": False,
+            # the host decides that a sandbox does not limit what its code can reach
+            "sandboxed, uncontrolled APIs permitted": True,
+            "a module called by trusted code": True,
+            "a module called by restricted code": False,
+            "trusted, option False": True,
+            "trusted, option True": False,
+            "trusted, option True in another case": False,
+            "trusted, option True, opened by restricted code": False,
+            "restricted, option False": False,
+            "restricted, sets option True": False,
+            "restricted, sets option False": False,
+        };
+
+        TmpDir tmp();
+    }
+
+    constructor() : Test("mysql values of the process", "1.0", \ARGV) {
+        addTestCase("the option", \optionTest());
+        addTestCase("the password", \passwordTest());
+        addTestCase("the user name", \userTest());
+        addTestCase("the login method", \methodTest());
+        addTestCase("a pool", \poolTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        setenv("MYSQL_PWD", EnvPassword);
+        File f();
+        f.open2(tmp.path + "/mysqltestcreator.qm", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        f.write(ModuleSource);
+    }
+
+    globalTearDown() {
+        unsetenv("MYSQL_PWD");
+    }
+
+    #! returns a datasource that a module creates for the code of a Program
+    private Datasource createByModule(string way, hash<auto> conf) {
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule(tmp.path + "/mysqltestcreator.qm");
+        if (way =~ /restricted/) {
+            p.setParseOptions(PO_NO_EXTERNAL_INFO);
+            p.disableParseOptions(PO_NO_CHILD_PO_RESTRICTIONS);
+        }
+        p.parse(ModuleCallerSource, "mysql-process-defaults-module");
+        return p.callFunction("create", conf);
+    }
+
+    private static Program getProgram(string way) {
+        Program p(way =~ /no filesystem/ ? PO_NO_FILESYSTEM
+            : (way =~ /^sandboxed/ ? PO_NO_CHILD_PO_RESTRICTIONS : PO_NO_EXTERNAL_INFO));
+        p.parse(Source, "mysql-process-defaults");
+        if (way =~ /^sandboxed/) {
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            sm.setRawDatasourcePolicy(True);
+            sm.setUncontrolledApiPolicy(way =~ /permitted/ ? True : False);
+            p.setSandboxManager(sm);
+        }
+        return p;
+    }
+
+    private static hash<auto> getConfig(string way, hash<auto> conf, int port) {
+        hash<auto> opts = {} + {"connect-timeout": 20};
+        if (way =~ /, option/) {
+            opts{way =~ /another case/ ? "No-Process-DEFAULTS" : Option} = way =~ /option True/ ? True : False;
+        }
+        return {"type": "mysql", "db": "db", "host": "127.0.0.1", "port": port, "options": opts} + conf;
+    }
+
+    #! opens a connection to the listener in the given way and returns the logins that arrived
+    private hash<auto> connect(string way, hash<auto> conf, *string method) {
+        hash<auto> rv;
+        # nothing after this may raise an exception outside of the block that ends the listener
+        LoginListener listener(method);
+        {
+            on_exit rv.logins = listener.stop();
+            try {
+                hash<auto> config = getConfig(way, conf, listener.port);
+                Datasource ds = way =~ /^a module/ ? createByModule(way, config) : new Datasource(config);
+                if (way =~ /opened by/) {
+                    getProgram(way).callFunction("open", ds);
+                } else {
+                    if (way =~ /sets option/) {
+                        getProgram(way).callFunction("set_option", ds, way =~ /True/ ? True : False);
+                    } else if (way =~ /^(restricted|sandboxed)/) {
+                        getProgram(way).callFunction("set_host", ds);
+                    }
+                    ds.open();
+                }
+                ds.close();
+            } catch (hash<ExceptionInfo> ex) {
+                rv.ex = ex;
+            }
+        }
+        return rv;
+    }
+
+    optionTest() {
+        hash<auto> info = dbi_get_driver_options("mysql"){Option};
+        assertEq("bool", info.type);
+        assertFalse(info.sensitive ?? False);
+    }
+
+    passwordTest() {
+        foreach hash<auto> i in (Ways.pairIterator()) {
+            # without a password: only a connection that may use the values of the process has the one of the environment
+            hash<auto> r = connect(i.key, {"user": User});
+            assertEq(({"user": User, "password": LoginListener::getScrambled(i.value ? EnvPassword : "")},), r.logins,
+                i.key);
+            assertEq("DBI:MYSQL:CONNECT-ERROR", r.ex.err, i.key);
+
+            # the password of the datasource
+            r = connect(i.key, {"user": User, "pass": Password});
+            assertEq(({"user": User, "password": LoginListener::getScrambled(Password)},), r.logins,
+                i.key + ": password");
+        }
+    }
+
+    userTest() {
+        foreach hash<auto> i in (Ways.pairIterator()) {
+            hash<auto> r = connect(i.key, {"pass": Password});
+            if (i.value) {
+                # the client library takes the name of the system user; the value is not shown
+                assertEq(1, r.logins.size(), i.key);
+                assertTrue(r.logins[0].user.val(), i.key);
+            } else {
+                assertEq("DBI:MYSQL:OPTION-ERROR", r.ex.err, i.key);
+                assertRegex("connection has no user name", r.ex.desc ?? "", i.key);
+                assertEq((), r.logins, i.key + ": no login is sent");
+            }
+        }
+    }
+
+    methodTest() {
+        foreach hash<auto> i in (Ways.pairIterator()) {
+            # the "dialog" method can ask for answers from the terminal of the process; its plugin can be missing
+            hash<auto> r = connect(i.key, {"user": User, "pass": Password}, "dialog");
+            assertEq("DBI:MYSQL:CONNECT-ERROR", r.ex.err, i.key);
+            assertEq(User, r.logins[0].user, i.key);
+            if (!i.value) {
+                assertNothing(r.logins[0].method_answer, i.key);
+            } else if (exists r.logins[0].method_answer) {
+                assertEq(binary(Password) + <00>, r.logins[0].method_answer, i.key);
+            }
+            # a method that uses the password only
+            r = connect(i.key, {"user": User, "pass": Password}, "mysql_native_password");
+            assertEq(LoginListener::getScrambled(Password), r.logins[0].method_answer, i.key + ": permitted method");
+        }
+    }
+
+    poolTest() {
+        foreach hash<auto> i in ({"trusted, option False": True, "trusted, option True": False}.pairIterator()) {
+            LoginListener listener();
+            list<hash<auto>> logins;
+            {
+                on_exit logins = listener.stop();
+                try {
+                    DatasourcePool pool(getConfig(i.key, {"user": User}, listener.port) + {"min": 1, "max": 2});
+                    pool.selectRow("select 1");
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq("DBI:MYSQL:CONNECT-ERROR", ex.err, i.key);
+                }
+            }
+            assertGt(0, logins.size(), i.key);
+            foreach hash<auto> login in (logins) {
+                assertEq({"user": User, "password": LoginListener::getScrambled(i.value ? EnvPassword : "")}, login,
+                    i.key);
+            }
+        }
+    }
+}

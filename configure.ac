@@ -634,6 +634,10 @@ MYSQL mysql; mysql_init(&mysql);
         if test -n "`grep MYSQL_OPT_LOCAL_INFILE ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_OPT_LOCAL_INFILE, 1, [Define if MYSQL_OPT_LOCAL_INFILE is available])
         fi
+        # check for the option that limits the login methods
+        if test -n "`grep MARIADB_OPT_RESTRICTED_AUTH ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MARIADB_OPT_RESTRICTED_AUTH, 1, [Define if MARIADB_OPT_RESTRICTED_AUTH is available])
+        fi
         with_mysql=yes
      fi
   else
