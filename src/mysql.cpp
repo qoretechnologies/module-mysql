@@ -394,6 +394,8 @@ static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
         mysql_close(db);
         return nullptr;
     }
+    // the statements that prepare the connection run before it has its own handler
+    qore_mysql_deny_local_files(db);
 #endif
     return db;
 }

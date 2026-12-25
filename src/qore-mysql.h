@@ -354,6 +354,10 @@ public:
 };
 
 DLLLOCAL MYSQL* qore_mysql_init(Datasource *ds, ExceptionSink* xsink);
+#ifdef QORE_MYSQL_HAVE_BULK_LOAD
+//! Refuses every local file that the server asks for on a handle that no connection uses yet
+DLLLOCAL void qore_mysql_deny_local_files(MYSQL* db);
+#endif
 //! Validates a connection timeout in seconds; zero selects the native client default.
 DLLLOCAL int qore_mysql_connect_timeout(QoreValue value, unsigned int& timeout, ExceptionSink* xsink);
 DLLLOCAL int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collation_str, ExceptionSink* xsink);

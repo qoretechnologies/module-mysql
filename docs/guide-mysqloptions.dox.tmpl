@@ -77,6 +77,8 @@
       \c auth_gssapi_client or \c dialog, gets an error of the client library.  With a client library without the
       \c MARIADB_OPT_RESTRICTED_AUTH option, no login method is loaded from a plugin file instead; a plugin that
       another connection of the process has loaded already is still found.
+    - no local file is sent to the server.  This holds for every connection of a driver with native bulk load, which
+      sends only the data of its own bulk load.
 
     @par Example
     @code{.py}

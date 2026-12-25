@@ -128,6 +128,15 @@ static inline int qore_mysql_restrict_login(MYSQL* db, const Datasource* ds, Exc
             "the process must be a host name or an address, without settings of the client library");
         return -1;
     }
+#if defined(HAVE_MYSQL_OPT_LOCAL_INFILE) && !defined(QORE_MYSQL_HAVE_BULK_LOAD)
+    // without the driver's own handler, the client library can send any file that the server asks for
+    unsigned int local_infile = 0;
+    if (mysql_options(db, MYSQL_OPT_LOCAL_INFILE, &local_infile)) {
+        xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not turn off local files for a connection that cannot use "
+            "the defaults of the process");
+        return -1;
+    }
+#endif
 #ifdef HAVE_MARIADB_OPT_RESTRICTED_AUTH
     int rc = mysql_options(db, MARIADB_OPT_RESTRICTED_AUTH, "mysql_native_password,mysql_old_password,"
         "mysql_clear_password,client_ed25519,sha256_password,caching_sha2_password,parsec");
