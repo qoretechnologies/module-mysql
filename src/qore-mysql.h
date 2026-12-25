@@ -57,22 +57,85 @@ typedef bool my_bool;
 #define QORE_MYSQL_OPT_CONNECT_TIMEOUT "connect-timeout"
 #define QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
 
-//! Returns true if the options of a datasource ask for a login without any value of the process
+//! Reads a value of the no-process-defaults option
+/** An option in a datasource string is text, which the conversions of Qore do not read as a boolean, so the text is read
+    here; a value with no clear meaning is an error, as it would otherwise decide which login is used.
+
+    @param v the value: a boolean, 0 or 1, or one of these texts in any case: true, false, yes, no, on, off, 1, 0
+    @param on set to the value of the option
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
+*/
+static inline int qore_mysql_parse_no_process_defaults(const QoreValue& v, bool& on, ExceptionSink* xsink) {
+    switch (v.getType()) {
+        case NT_NOTHING:
+            on = false;
+            return 0;
+        case NT_BOOLEAN:
+            on = v.getAsBool();
+            return 0;
+        case NT_INT: {
+            int64 i = v.getAsBigInt();
+            if (i == 0 || i == 1) {
+                on = i;
+                return 0;
+            }
+            break;
+        }
+        case NT_STRING: {
+            QoreString str(*v.get<const QoreStringNode>());
+            str.trim();
+            static const char* const on_text[] = {"true", "yes", "on", "1"};
+            static const char* const off_text[] = {"false", "no", "off", "0"};
+            for (const char* t : on_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = true;
+                    return 0;
+                }
+            }
+            for (const char* t : off_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = false;
+                    return 0;
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    // the value is not shown, as it can be a part of a datasource string that was split in another way than intended
+    xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the value of the '" QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "' option "
+        "must be a boolean or one of the texts true, false, yes, no, on, off, 1 and 0");
+    return -1;
+}
+
+//! Determines if the options of a datasource ask for a login without any value of the process
 /** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
     than once in different spellings, one true value is enough.
 
     @param opts the options of the datasource; can be nullptr
+    @param on set to true if the login must not use any value of the process
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
 */
-static inline bool qore_mysql_wants_no_process_defaults(const QoreHashNode* opts) {
+static inline int qore_mysql_wants_no_process_defaults(const QoreHashNode* opts, bool& on, ExceptionSink* xsink) {
+    on = false;
     if (opts) {
         ConstHashIterator hi(opts);
         while (hi.next()) {
-            if (!strcasecmp(hi.getKey(), QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS) && hi.get().getAsBool()) {
-                return true;
+            if (!strcasecmp(hi.getKey(), QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+                bool value;
+                if (qore_mysql_parse_no_process_defaults(hi.get(), value, xsink)) {
+                    return -1;
+                }
+                on = on || value;
             }
         }
     }
-    return false;
+    return 0;
 }
 
 class QoreMysqlConnection;
@@ -538,8 +601,7 @@ public:
             return qore_mysql_connect_timeout(val, connect_timeout, xsink);
         }
         if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
-            no_process_defaults = val.getAsBool();
-            return 0;
+            return qore_mysql_parse_no_process_defaults(val, no_process_defaults, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;

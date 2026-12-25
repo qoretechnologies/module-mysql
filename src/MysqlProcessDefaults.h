@@ -2,7 +2,7 @@
 /*
     MysqlProcessDefaults.h
 
-    Keeps the login of the process out of the connections that restricted code has configured
+    Keeps the login of the process out of the connections that sandboxed code has configured
 
     Qore Programming Language
 
@@ -28,8 +28,9 @@
     if none is given, the name of the system user, if there is no user name, and, if the server asks for such a login,
     the Kerberos ticket of the process or an answer from its terminal.
 
-    These values belong to whoever runs the process.  A connection gets them only if all code that configured it may
-    read them, and not if the datasource has the no-process-defaults option.
+    These values belong to whoever runs the process.  A connection does not get them if sandboxed code, or code acting
+    for it, configured it, or if the datasource has the no-process-defaults option.  Code that no sandbox governs is
+    not limited, also if it is parsed with restricting parse options (PO_NO_*).
 */
 
 #ifndef _QORE_MYSQL_PROCESS_DEFAULTS_H
@@ -37,7 +38,33 @@
 
 #include "qore-mysql.h"
 
-#include <strings.h>
+#include <string.h>
+
+#ifdef _QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS
+//! Returns true if sandboxed code, or code acting for it, made an entry of the record of a datasource
+/** Code of a library module that sandboxed code called is recorded with the sandbox of its caller.  A sandbox that
+    permits uncontrolled APIs does not count, as its code can read the values of the process itself, unless the code (or
+    the code that it acted for) is restricted from them.
+*/
+static inline bool qore_mysql_is_sandboxed_chooser(const QoreDatasourceConnectChoosers& choosers, size_t i,
+        ExceptionSink* xsink) {
+    // a record that cannot be read is never a permission
+    QoreModuleCommandRestrictions r;
+    QoreParseOptions caller;
+    if (!choosers.getRestrictions(i, r) || !choosers.getCallerDomainRestrictions(i, caller) || r.isSandboxed()
+        || !choosers.allowsUncontrolledApis(i)) {
+        return true;
+    }
+    ReferenceHolder<QoreSandboxManager> sm(choosers.getPolicyManagerRef(i), xsink);
+    if (!sm) {
+        return false;
+    }
+    // the client library reads the environment, and the Kerberos ticket is a file
+    QoreParseOptions restricting(PO_NO_EXTERNAL_INFO);
+    restricting |= QoreParseOptions(PO_NO_FILESYSTEM);
+    return r.hasAny(restricting) || caller.hasAny(restricting);
+}
+#endif
 
 //! Determines if the login may use values of the process
 /** @param ds the datasource
@@ -51,7 +78,11 @@ static inline int qore_mysql_check_chooser(const Datasource* ds, bool& host_valu
     {
         // the code that configured the connection can also say so
         ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
-        if (qore_mysql_wants_no_process_defaults(*opts)) {
+        bool on;
+        if (qore_mysql_wants_no_process_defaults(*opts, on, xsink)) {
+            return -1;
+        }
+        if (on) {
             return 0;
         }
     }
@@ -60,25 +91,17 @@ static inline int qore_mysql_check_chooser(const Datasource* ds, bool& host_valu
     if (ds->getConnectChoosers(choosers, xsink)) {
         return -1;
     }
-    // the client library reads the environment and the Kerberos ticket is a file
-    QoreParseOptions restricting(PO_NO_EXTERNAL_INFO);
-    restricting |= QoreParseOptions(PO_NO_FILESYSTEM);
     size_t num = choosers.size();
     for (size_t i = 0; i < num; ++i) {
-        // a record that cannot be read is never a permission
-        QoreModuleCommandRestrictions r;
-        QoreParseOptions caller;
-        if (!choosers.getRestrictions(i, r) || r.isSandboxed() || r.hasAny(restricting)
-            || !choosers.getCallerDomainRestrictions(i, caller) || caller.hasAny(restricting)
-            || !choosers.allowsUncontrolledApis(i)) {
+        if (qore_mysql_is_sandboxed_chooser(choosers, i, xsink)) {
             return 0;
         }
     }
     // a datasource always has a creator
     host_values = num > 0;
-#elif defined(QORE_HAVE_CALLER_AMBIENT_PREDICATES)
+#elif defined(_QORE_HAS_SANDBOX_UNCONTROLLED_API_POLICY)
     // a Qore library without the record: the code that opens the connection decides
-    host_values = qore_caller_may_receive_host_secrets();
+    host_values = qore_sandbox_allows_uncontrolled_apis(QoreSandboxManagerHelper::Policy);
 #else
     host_values = true;
 #endif
@@ -96,6 +119,13 @@ static inline int qore_mysql_restrict_login(MYSQL* db, const Datasource* ds, Exc
     if (!user || !*user) {
         xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the connection has no user name, which must be given, as the "
             "connection cannot use the defaults of the process");
+        return -1;
+    }
+    // MariaDB Connector/C reads such a host as a list of settings, which can replace the ones made here
+    const char* host = ds->getHostName();
+    if (host && (strpbrk(host, ";=") || strstr(host, "://"))) {
+        xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the host name of a connection that cannot use the defaults of "
+            "the process must be a host name or an address, without settings of the client library");
         return -1;
     }
 #ifdef HAVE_MARIADB_OPT_RESTRICTED_AUTH

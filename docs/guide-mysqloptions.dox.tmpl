@@ -55,16 +55,21 @@
 
     A connection uses none of these values:
     - if the \c no-process-defaults option of the datasource is \c True
-    - if code that chose the connection (that created the datasource, or set a connection value or the
-      \c no-process-defaults option) is governed by a sandbox that does not permit uncontrolled APIs, or is
-      restricted with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM, whatever the value of the option; this is also
-      the case if such code called the library module that created the datasource
+    - if sandboxed code chose the connection (created the datasource, or set a connection value or the
+      \c no-process-defaults option), whatever the value of the option; this is also the case if sandboxed code called
+      the library module that created the datasource
+
+    Sandboxed code is code governed by a sandbox that does not permit uncontrolled APIs, or that does, but whose code is
+    also restricted with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM.  Such parse options without a sandbox do not
+    change the login.
 
     The code that opens or uses a datasource does not count: a connection that trusted code configured and lent keeps
     its login.
 
     For such a connection:
     - a user name is required; without one, \c DBI:MYSQL:OPTION-ERROR is raised before a login is sent
+    - the host must be a host name or an address: with a \c ';', \c '=' or <tt>://</tt> in it, which the client
+      library can read as settings, \c DBI:MYSQL:OPTION-ERROR is raised
     - without a password, the login is made with an empty password
     - only login methods that use nothing but the user name and the password are accepted
       (\c mysql_native_password, \c mysql_old_password, \c mysql_clear_password, \c client_ed25519,
@@ -77,6 +82,10 @@
     @code{.py}
 Datasource ds("mysql:app/pass@orders%db.internal:3306{no-process-defaults=True}");
     @endcode
+
+    The value is a boolean, 0 or 1, or one of the texts \c true, \c yes, \c on, \c 1, \c false, \c no, \c off and \c 0
+    in any case, as in a datasource string; the option without a value is \c True.  With any other value the connection
+    is not opened, and \c DBI:MYSQL:OPTION-ERROR is raised.
 
     The option changes the login only.  The default socket and port of the client library (see @ref mysql_sandbox) and
     its own environment variables for plugins and TLS remain settings of the process, and a server can still accept a

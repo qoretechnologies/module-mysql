@@ -161,7 +161,7 @@ nothing sub set_host(Datasource ds) {
     ds.setHostName(\"127.0.0.1\");
 }
 
-nothing sub set_option(Datasource ds, bool value) {
+nothing sub set_option(Datasource ds, auto value) {
     ds.setOption(\"no-process-defaults\", value);
 }
 
@@ -194,20 +194,45 @@ Datasource sub create(hash<auto> conf) {
         const Ways = {
             "trusted": True,
             "trusted, opened by restricted code": True,
-            "restricted, no external information": False,
-            "restricted, no filesystem": False,
+            # only a sandbox limits a login, and not parse options alone
+            "restricted, no external information": True,
+            "restricted, no filesystem": True,
             "sandboxed": False,
             # the host decides that a sandbox does not limit what its code can reach
             "sandboxed, uncontrolled APIs permitted": True,
+            "sandboxed, uncontrolled APIs permitted, no external information": False,
             "a module called by trusted code": True,
-            "a module called by restricted code": False,
+            "a module called by restricted code": True,
+            "a module called by sandboxed code": False,
+            "a module called by sandboxed code, uncontrolled APIs permitted": True,
+            "a module called by sandboxed and restricted code, uncontrolled APIs permitted": False,
             "trusted, option False": True,
             "trusted, option True": False,
             "trusted, option True in another case": False,
             "trusted, option True, opened by restricted code": False,
-            "restricted, option False": False,
+            "restricted, option False": True,
             "restricted, sets option True": False,
-            "restricted, sets option False": False,
+            "restricted, sets option False": True,
+            "sandboxed, option False": False,
+            "sandboxed, sets option False": False,
+        };
+
+        #! what follows the name of the option in a datasource string, and its meaning
+        const OptionTexts = {
+            "": "on",
+            "=True": "on",
+            "=TRUE": "on",
+            "=1": "on",
+            "=yes": "on",
+            "=on": "on",
+            "=False": "off",
+            "=false": "off",
+            "=0": "off",
+            "=no": "off",
+            "=Off": "off",
+            "=maybe": "error",
+            "=2": "error",
+            "=": "error",
         };
 
         TmpDir tmp();
@@ -215,6 +240,9 @@ Datasource sub create(hash<auto> conf) {
 
     constructor() : Test("mysql values of the process", "1.0", \ARGV) {
         addTestCase("the option", \optionTest());
+        addTestCase("the option as text", \optionTextTest());
+        addTestCase("the option in two spellings", \spellingTest());
+        addTestCase("a host with settings", \hostTest());
         addTestCase("the password", \passwordTest());
         addTestCase("the user name", \userTest());
         addTestCase("the login method", \methodTest());
@@ -242,22 +270,30 @@ Datasource sub create(hash<auto> conf) {
             p.disableParseOptions(PO_NO_CHILD_PO_RESTRICTIONS);
         }
         p.parse(ModuleCallerSource, "mysql-process-defaults-module");
+        if (way =~ /sandboxed/) {
+            p.setSandboxManager(getSandbox(way));
+        }
         return p.callFunction("create", conf);
     }
 
     private static Program getProgram(string way) {
         Program p(way =~ /no filesystem/ ? PO_NO_FILESYSTEM
-            : (way =~ /^sandboxed/ ? PO_NO_CHILD_PO_RESTRICTIONS : PO_NO_EXTERNAL_INFO));
+            : (way =~ /^sandboxed/ && way !~ /no external/ ? PO_NO_CHILD_PO_RESTRICTIONS : PO_NO_EXTERNAL_INFO));
         p.parse(Source, "mysql-process-defaults");
         if (way =~ /^sandboxed/) {
-            SandboxManager sm();
-            sm.setNetworkDefaultPolicy(True);
-            sm.setFilesystemDefaultPolicy(True);
-            sm.setRawDatasourcePolicy(True);
-            sm.setUncontrolledApiPolicy(way =~ /permitted/ ? True : False);
-            p.setSandboxManager(sm);
+            p.setSandboxManager(getSandbox(way));
         }
         return p;
+    }
+
+    #! returns a sandbox that permits the connection
+    private static SandboxManager getSandbox(string way) {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        sm.setRawDatasourcePolicy(True);
+        sm.setUncontrolledApiPolicy(way =~ /permitted/ ? True : False);
+        return sm;
     }
 
     private static hash<auto> getConfig(string way, hash<auto> conf, int port) {
@@ -302,9 +338,87 @@ Datasource sub create(hash<auto> conf) {
         assertFalse(info.sensitive ?? False);
     }
 
+    #! the option in a datasource string is text, which is read in the same way with all parse options
+    optionTextTest() {
+        foreach string mode in ("%modern", "%new-style\n%strict-bool-eval", "%new-style\n%perl-bool-eval") {
+            foreach hash<auto> i in (OptionTexts.pairIterator()) {
+                string label = sprintf("%y, option %y", mode, i.key);
+                hash<auto> r = openString(mode, sprintf("{no-process-defaults%s}", i.key));
+                checkText(i.value, r, label);
+                r = openString(mode, "", (i.key =~ x/^=?(.*)$/)[0]);
+                # without a value, the text is empty
+                checkText(i.key == "" ? "error" : i.value, r, label + " set later");
+            }
+        }
+    }
+
+    #! the option can be given in different spellings: one that is set is enough
+    spellingTest() {
+        foreach hash<auto> opts in (
+            {"no-process-defaults": True, "No-Process-Defaults": False},
+            {"no-process-defaults": "off", "No-Process-Defaults": "on"},
+        ) {
+            LoginListener listener();
+            list<hash<auto>> logins;
+            {
+                on_exit logins = listener.stop();
+                Datasource ds({"type": "mysql", "user": User, "db": "db", "host": "127.0.0.1", "port": listener.port,
+                    "options": opts});
+                assertThrows("DBI:MYSQL:CONNECT-ERROR", \ds.open());
+            }
+            assertEq(({"user": User, "password": binary()},), logins, sprintf("%y", opts));
+        }
+    }
+
+    private checkText(string expected, hash<auto> r, string label) {
+        if (expected == "error") {
+            assertEq("DBI:MYSQL:OPTION-ERROR", r.ex.err, label);
+            assertRegex("must be a boolean", r.ex.desc ?? "", label);
+            assertEq((), r.logins, label + ": no login is sent");
+            return;
+        }
+        assertEq("DBI:MYSQL:CONNECT-ERROR", r.ex.err, label);
+        assertEq(LoginListener::getScrambled(expected == "on" ? "" : EnvPassword), r.logins[0].password, label);
+    }
+
+    #! opens a datasource given by a string in a Program with the given parse directives
+    private hash<auto> openString(string directives, string options, *string text) {
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.parse(directives + "
+sub open_string(string str, *string text) {
+    Datasource ds(str);
+    if (exists text) {
+        ds.setOption('no-process-defaults', text);
+    }
+    ds.open();
+}
+", "mysql-process-defaults-string");
+        hash<auto> rv;
+        LoginListener listener();
+        {
+            on_exit rv.logins = listener.stop();
+            try {
+                p.callFunction("open_string", sprintf("mysql:%s@db%%127.0.0.1:%d%s", User, listener.port, options),
+                    text);
+            } catch (hash<ExceptionInfo> ex) {
+                rv.ex = ex;
+            }
+        }
+        return rv;
+    }
+
+    #! the client library must not read settings from the host name when the option is set
+    hostTest() {
+        foreach string host in ("127.0.0.1;x", "x=127.0.0.1", "x://127.0.0.1") {
+            Datasource ds(getConfig("trusted, option True", {"user": User, "host": host}, 1));
+            assertThrows("DBI:MYSQL:OPTION-ERROR", "without settings", \ds.open());
+        }
+    }
+
     passwordTest() {
         foreach hash<auto> i in (Ways.pairIterator()) {
-            # without a password: only a connection that may use the values of the process has the one of the environment
+            # without a password: only a connection that may use the values of the process has the one of the
+            # environment
             hash<auto> r = connect(i.key, {"user": User});
             assertEq(({"user": User, "password": LoginListener::getScrambled(i.value ? EnvPassword : "")},), r.logins,
                 i.key);
