@@ -61,7 +61,9 @@
 
     Sandboxed code is code governed by a sandbox that does not permit uncontrolled APIs, or that does, but whose code is
     also restricted with \c PO_NO_EXTERNAL_INFO or \c PO_NO_FILESYSTEM.  Such parse options without a sandbox do not
-    change the login.
+    change the login.  Trusted code that chose the connection inside \c SandboxManager::callWithSystemPolicy() or in a
+    \c SandboxManager::createSystemPolicyCall() capability for a sandboxed caller acts as the system and is not
+    sandboxed code; it sets the \c no-process-defaults option if the connection must not use these values.
 
     The code that opens or uses a datasource does not count: a connection that trusted code configured and lent keeps
     its login.

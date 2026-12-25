@@ -45,13 +45,17 @@
 /** Code of a library module that sandboxed code called is recorded with the sandbox of its caller.  A sandbox that
     permits uncontrolled APIs does not count, as its code can read the values of the process itself, unless the code (or
     the code that it acted for) is restricted from them.
+
+    Trusted code in a system-policy call (SandboxManager::callWithSystemPolicy()) acts as the system and is not
+    sandboxed, so the policy of the entry decides: QoreModuleCommandRestrictions::isSandboxed() sees the caller beyond
+    such a call.
 */
 static inline bool qore_mysql_is_sandboxed_chooser(const QoreDatasourceConnectChoosers& choosers, size_t i,
         ExceptionSink* xsink) {
     // a record that cannot be read is never a permission
     QoreModuleCommandRestrictions r;
     QoreParseOptions caller;
-    if (!choosers.getRestrictions(i, r) || !choosers.getCallerDomainRestrictions(i, caller) || r.isSandboxed()
+    if (!choosers.getRestrictions(i, r) || !choosers.getCallerDomainRestrictions(i, caller)
         || !choosers.allowsUncontrolledApis(i)) {
         return true;
     }

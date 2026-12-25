@@ -168,6 +168,11 @@ nothing sub set_option(Datasource ds, auto value) {
 nothing sub open(Datasource ds) {
     ds.open();
 }
+
+# calls code that other code gave to this Program
+nothing sub call(code c, Datasource ds) {
+    c(ds);
+}
 ";
 
         #! a library module that creates a datasource from the values of its caller
@@ -215,6 +220,11 @@ Datasource sub create(hash<auto> conf) {
             "restricted, sets option False": True,
             "sandboxed, option False": False,
             "sandboxed, sets option False": False,
+            # trusted code that acts as the system for a sandboxed caller
+            "system-policy call for sandboxed code": True,
+            "system-policy capability for sandboxed code": True,
+            # code that is created while the sandboxed caller is served has the caller's sandbox
+            "system-policy call of code with the caller's sandbox": False,
         };
 
         #! what follows the name of the option in a datasource string, and its meaning
@@ -304,6 +314,19 @@ Datasource sub create(hash<auto> conf) {
         return {"type": "mysql", "db": "db", "host": "127.0.0.1", "port": port, "options": opts} + conf;
     }
 
+    #! returns code that sets the host in a system-policy call
+    private static code getSystemSetter(string way) {
+        if (way =~ /caller's sandbox/) {
+            return sub (Datasource ds) {
+                SandboxManager::callWithSystemPolicy(sub () { ds.setHostName("127.0.0.1"); });
+            };
+        }
+        code setter = sub (Datasource ds) { ds.setHostName("127.0.0.1"); };
+        return way =~ /capability/
+            ? SandboxManager::createSystemPolicyCall(setter)
+            : sub (Datasource ds) { SandboxManager::callWithSystemPolicy(setter, (ds,)); };
+    }
+
     #! opens a connection to the listener in the given way and returns the logins that arrived
     private hash<auto> connect(string way, hash<auto> conf, *string method) {
         hash<auto> rv;
@@ -321,6 +344,8 @@ Datasource sub create(hash<auto> conf) {
                         getProgram(way).callFunction("set_option", ds, way =~ /True/ ? True : False);
                     } else if (way =~ /^(restricted|sandboxed)/) {
                         getProgram(way).callFunction("set_host", ds);
+                    } else if (way =~ /^system-policy/) {
+                        getProgram("sandboxed").callFunction("call", getSystemSetter(way), ds);
                     }
                     ds.open();
                 }
