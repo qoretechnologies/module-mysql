@@ -1393,7 +1393,7 @@ QoreHashNode* MyResult::getSingleRow(ExceptionSink* xsink) {
 
    QoreString tstr;
    for (int i = 0; i < num_fields; i++)
-      assign_column_value(tstr, enc, field[i].name, *h, getBoundColumnValue(i));
+      assign_column_value(tstr, enc, field[i].name.c_str(), *h, getBoundColumnValue(i));
 
    return h;
 }
@@ -1402,7 +1402,7 @@ QoreHashNode* MyResult::getSingleRow(ExceptionSink* xsink) {
 void MyResult::setupColumns(QoreHashNode& h) {
    QoreString tstr;
    for (int i = 0; i < num_fields; i++)
-      assign_column_value(tstr, enc, field[i].name, h, new QoreListNode);
+      assign_column_value(tstr, enc, field[i].name.c_str(), h, new QoreListNode);
 }
 
 int MyResult::bind(MYSQL_STMT *stmt) {
@@ -1936,7 +1936,10 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
         QoreValue v;
 
         MyResult tmpres(mydata, ds->getQoreEncoding());
-        tmpres.set(tmp_stmt);
+        if (tmpres.set(tmp_stmt)) {
+            MysqlDiagnostic(*ds, tmp_stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+            return nullptr;
+        }
         // don't even execute the statement if there is no result data
         if (tmpres) {
             // execute the temporary statement
@@ -1992,6 +1995,14 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
     return h.release();
 }
 
+int QoreMysqlBindGroup::setResult(ExceptionSink* xsink) {
+    if (myres.set(stmt)) {
+        MysqlDiagnostic(*ds, stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+        return -1;
+    }
+    return 0;
+}
+
 int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
     assert(stmt);
     myres.reset();
@@ -2007,9 +2018,7 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
         return -1;
     }
 
-    myres.set(stmt);
-
-    return 0;
+    return setResult(xsink);
 }
 
 int QoreMysqlBindGroup::getDataRows(QoreListNode& l, ExceptionSink* xsink, int max) {
@@ -2509,8 +2518,7 @@ int QoreMysqlPreparedStatement::exec(ExceptionSink* xsink) {
 int QoreMysqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
    assert(stmt);
    have_row = false;
-   myres.set(stmt);
-   return 0;
+   return setResult(xsink);
 }
 
 QoreHashNode* QoreMysqlPreparedStatement::fetchRow(ExceptionSink* xsink) {

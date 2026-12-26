@@ -35,7 +35,9 @@
 #include <mysql.h>
 #include <errmsg.h>
 
+#include <memory>
 #include <string>
+#include <vector>
 #include <limits>
 
 #if defined(QDBI_METHOD_BULK_LOAD_BEGIN) && defined(HAVE_MYSQL_SET_LOCAL_INFILE_HANDLER) \
@@ -63,7 +65,20 @@ class QoreMysqlBulkLoadState;
 
 class MyResult {
 private:
-   MYSQL_FIELD *field;
+   //! what the driver uses of the description of a result column
+   /** The array that mysql_fetch_fields() returns for a prepared statement belongs to the statement, not to the
+       MYSQL_RES: the client library replaces or changes it when the statement is prepared or executed again, and frees
+       it when the statement is closed.  The driver therefore works with a copy of its own.
+   */
+   struct Column {
+      std::string name;
+      unsigned long length;
+      enum_field_types type;
+      unsigned int flags;
+      unsigned int decimals;
+      unsigned int charsetnr;
+   };
+   std::vector<Column> field;
    int num_fields;
    MYSQL_BIND *bindbuf;
    struct bindInfo {
@@ -79,7 +94,7 @@ private:
 
 public:
    DLLLOCAL MyResult(QoreMysqlConnection* c, const QoreEncoding* n_enc)
-      : field(0), num_fields(0), bindbuf(0), bi(0), conn(c), enc(n_enc) {
+      : num_fields(0), bindbuf(0), bi(0), conn(c), enc(n_enc) {
    }
 
    DLLLOCAL ~MyResult() {
@@ -115,16 +130,33 @@ public:
          delete [] bi;
          bi = 0;
       }
+      // after the buffers, which are freed by column
+      field.clear();
+      num_fields = 0;
    }
 
-   DLLLOCAL void set(MYSQL_STMT* stmt) {
+   //! copies the description of the statement's result columns; a statement without a result has none
+   /** @return 0 = OK, -1 = the statement has result columns, but the client library did not describe them; the error is
+       in the statement
+   */
+   DLLLOCAL int set(MYSQL_STMT* stmt) {
       reset();
-      MYSQL_RES* res = mysql_stmt_result_metadata(stmt);
-      if (res) {
-         field = mysql_fetch_fields(res);
-         num_fields = mysql_num_fields(res);
-         mysql_free_result(res);
+      std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES*)> res(mysql_stmt_result_metadata(stmt), mysql_free_result);
+      if (!res) {
+         return mysql_stmt_field_count(stmt) ? -1 : 0;
       }
+      const MYSQL_FIELD* fields = mysql_fetch_fields(res.get());
+      const unsigned int count = mysql_num_fields(res.get());
+      if (!fields && count) {
+         return -1;
+      }
+      field.reserve(count);
+      for (unsigned int i = 0; i < count; ++i) {
+         const MYSQL_FIELD& f = fields[i];
+         field.push_back({f.name ? f.name : "", f.length, f.type, f.flags, f.decimals, f.charsetnr});
+      }
+      num_fields = static_cast<int>(count);
+      return 0;
    }
 
    DLLLOCAL operator bool() const {
@@ -170,8 +202,8 @@ public:
       return static_cast<const char*>(bindbuf[i].buffer);
    }
 
-   DLLLOCAL char *getFieldName(int i) {
-      return field[i].name;
+   DLLLOCAL const char* getFieldName(int i) const {
+      return field[i].name.c_str();
    }
 
    DLLLOCAL unsigned long getFieldMaxLength(int i) {
@@ -653,6 +685,9 @@ protected:
     }
 
     DLLLOCAL int execIntern(ExceptionSink* xsink);
+
+    //! reads the description of the statement's result columns; returns -1 = error, 0 = OK
+    DLLLOCAL int setResult(ExceptionSink* xsink);
 
     DLLLOCAL int getDataRows(QoreListNode& l, ExceptionSink* xsink, int max = -1);
     DLLLOCAL int getDataColumns(QoreHashNode& h, ExceptionSink* xsink, int max = -1, bool cols = false);
