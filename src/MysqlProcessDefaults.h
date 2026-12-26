@@ -25,7 +25,8 @@
 
 /** @file
     The client library completes a login with values of the process: the password in the MYSQL_PWD environment variable,
-    if none is given, the name of the system user, if there is no user name, and, if the server asks for such a login,
+    if none is given, the name of the system user, if there is no user name or if the server reads it from a local
+    socket, and, if the server asks for such a login,
     the Kerberos ticket of the process or an answer from its terminal.
 
     These values belong to whoever runs the process.  A connection does not get them if sandboxed code, or code acting
@@ -112,6 +113,13 @@ static inline int qore_mysql_check_chooser(const Datasource* ds, bool& host_valu
     return 0;
 }
 
+//! Returns the server of a connection that is made by TCP only
+/** @param host the host of the datasource, which can be missing
+*/
+static inline const char* qore_mysql_get_tcp_host(const char* host) {
+    return host && *host ? host : "127.0.0.1";
+}
+
 //! Prepares a handle for a login that has only the values of the datasource
 /** The client library chooses the login method that the server names; only those that use nothing but the user name and
     password of the connection are permitted.
@@ -125,11 +133,21 @@ static inline int qore_mysql_restrict_login(MYSQL* db, const Datasource* ds, Exc
             "connection cannot use the defaults of the process");
         return -1;
     }
-    // MariaDB Connector/C reads such a host as a list of settings, which can replace the ones made here
+    // MariaDB Connector/C reads such a host as a list of settings, which can replace the ones made here; a path would
+    // be a socket
     const char* host = ds->getHostName();
-    if (host && (strpbrk(host, ";=") || strstr(host, "://"))) {
+    if (host && strpbrk(host, ";=/")) {
         xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the host name of a connection that cannot use the defaults of "
-            "the process must be a host name or an address, without settings of the client library");
+            "the process must be a host name or an address, without settings of the client library or the path of a "
+            "socket");
+        return -1;
+    }
+    // a server can accept the system user of the process, which it reads from a local socket, as the login, so the
+    // connection is always made by TCP, also to "localhost"
+    unsigned int protocol = MYSQL_PROTOCOL_TCP;
+    if (mysql_options(db, MYSQL_OPT_PROTOCOL, &protocol)) {
+        xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not set the protocol of a connection that cannot use the "
+            "defaults of the process");
         return -1;
     }
 #if defined(HAVE_MYSQL_OPT_LOCAL_INFILE) && !defined(QORE_MYSQL_HAVE_BULK_LOAD)

@@ -253,6 +253,7 @@ Datasource sub create(hash<auto> conf) {
         addTestCase("the option as text", \optionTextTest());
         addTestCase("the option in two spellings", \spellingTest());
         addTestCase("a host with settings", \hostTest());
+        addTestCase("the local server", \localTest());
         addTestCase("the password", \passwordTest());
         addTestCase("the user name", \userTest());
         addTestCase("the login method", \methodTest());
@@ -325,6 +326,21 @@ Datasource sub create(hash<auto> conf) {
         return way =~ /capability/
             ? SandboxManager::createSystemPolicyCall(setter)
             : sub (Datasource ds) { SandboxManager::callWithSystemPolicy(setter, (ds,)); };
+    }
+
+    #! the local server is reached by TCP: it could read the system user of the process from a socket
+    localTest() {
+        # the values that make the driver use the socket otherwise (see mysql-sandbox.qtest)
+        foreach *string host in ((NOTHING, "", "localhost")) {
+            foreach string way in ("trusted, option True", "sandboxed, option False",
+                    "a module called by sandboxed code") {
+                string label = sprintf("%s, host %y", way, host);
+                hash<auto> h = connect(way, {"user": User, "pass": Password, "host": host});
+                assertEq(1, h.logins.size(), sprintf("%s: %s", label, h.ex.desc ?? ""));
+                assertEq(User, h.logins[0].user, label);
+                assertEq(LoginListener::getScrambled(Password), h.logins[0].password, label);
+            }
+        }
     }
 
     #! opens a connection to the listener in the given way and returns the logins that arrived
@@ -434,7 +450,7 @@ sub open_string(string str, *string text) {
 
     #! the client library must not read settings from the host name when the option is set
     hostTest() {
-        foreach string host in ("127.0.0.1;x", "x=127.0.0.1", "x://127.0.0.1") {
+        foreach string host in ("127.0.0.1;x", "x=127.0.0.1", "x://127.0.0.1", tmp.path + "/x.sock") {
             Datasource ds(getConfig("trusted, option True", {"user": User, "host": host}, 1));
             assertThrows("DBI:MYSQL:OPTION-ERROR", "without settings", \ds.open());
         }

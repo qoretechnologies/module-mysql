@@ -11,8 +11,9 @@
     destination that the client library connects to: a connection without a host or with the host \c localhost (in
     lower case) goes to the UNIX socket given with the \c MYSQL_UNIX_PORT environment variable (also
     \c MARIADB_UNIX_PORT with MariaDB Connector/C) when the driver was loaded, or the library's default socket, which
-    the filesystem policy decides; any other host by TCP to the port of the datasource or to port 3306.  The driver
-    reads no option file, which could name another destination.  A connection handler host (\c "scheme://..."), an
+    the filesystem policy decides; any other host by TCP to the port of the datasource or to port 3306.  A connection
+    that takes no login from the process always goes by TCP (see @ref mysql_process_defaults).  The driver reads no
+    option file, which could name another destination.  A connection handler host (\c "scheme://..."), an
     abstract UNIX socket (\c "@..."), and any connection on Windows (TCP to \c localhost, named pipes, shared
     memory) are refused with \c NETWORK-ACCESS-DENIED.
 
@@ -51,7 +52,8 @@
 
     The client library completes a login with values of the process that it runs in: the password in the
     \c MYSQL_PWD environment variable if the datasource has no password, the name of the system user if it has no user
-    name, and, if the server asks for such a login, the Kerberos ticket of the process or an answer from its terminal.
+    name, and, over a UNIX socket, the system user itself, which the server can read from the socket; and, if the server
+    asks for such a login, the Kerberos ticket of the process or an answer from its terminal.
 
     A connection uses none of these values:
     - if the \c no-process-defaults option of the datasource is \c True
@@ -70,8 +72,12 @@
 
     For such a connection:
     - a user name is required; without one, \c DBI:MYSQL:OPTION-ERROR is raised before a login is sent
-    - the host must be a host name or an address: with a \c ';', \c '=' or <tt>://</tt> in it, which the client
-      library can read as settings, \c DBI:MYSQL:OPTION-ERROR is raised
+    - the host must be a host name or an address: with a \c ';', \c '=' or \c '/' in it, which the client library can
+      read as settings or as a path, \c DBI:MYSQL:OPTION-ERROR is raised
+    - the connection is always made by TCP: without a host to \c 127.0.0.1, and also for the host \c localhost, so
+      that the server cannot accept the system user of the process, which it reads from a UNIX socket, as the login.
+      The server must listen on that address; otherwise the connection fails with the error of the client library.
+      A sandbox decides about it with its network policy.
     - without a password, the login is made with an empty password
     - only login methods that use nothing but the user name and the password are accepted
       (\c mysql_native_password, \c mysql_old_password, \c mysql_clear_password, \c client_ed25519,
@@ -91,10 +97,8 @@ Datasource ds("mysql:app/pass@orders%db.internal:3306{no-process-defaults=True}"
     in any case, as in a datasource string; the option without a value is \c True.  With any other value the connection
     is not opened, and \c DBI:MYSQL:OPTION-ERROR is raised.
 
-    The option changes the login only.  The default socket and port of the client library (see @ref mysql_sandbox) and
-    its own environment variables for plugins and TLS remain settings of the process, and a server can still accept a
-    connection to its UNIX socket by the system user of the process, which the server reads from the socket: a sandbox
-    decides with its filesystem policy which sockets can be reached.
+    The option changes the login and the use of a UNIX socket only.  The client library's own environment variables for
+    plugins and TLS remain settings of the process.
 
     @since mysql driver 2.3
 

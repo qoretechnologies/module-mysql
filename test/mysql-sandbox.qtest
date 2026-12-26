@@ -14,7 +14,7 @@
 
 #! The mysql driver reports the destination of its connections to the sandbox (qore#5747)
 /** A connection without a host or with \c localhost goes to the UNIX socket (MYSQL_UNIX_PORT or the library's
-    default), any other host by TCP to the given or the default port; a connection that was checked connects to the
+    default) if the sandbox permits uncontrolled APIs, and otherwise by TCP to this host; any other host by TCP to the given or the default port; a connection that was checked connects to the
     checked socket or addresses only.
 
     No database is needed: the refused cases never connect, and the allowed ones connect to a fixture socket of the
@@ -49,6 +49,7 @@ class MysqlSandboxTest inherits QUnit::Test {
         addTestCase("a host name is connected to by its checked addresses in turn", \testHostName());
         addTestCase("connection handler hosts are refused", \testHandlerHost());
         addTestCase("the UNIX socket is checked and connected to", \testSocket());
+        addTestCase("the local server is connected to by TCP", \testLocalTcp());
         addTestCase("a socket directory replaced after the check is not used", \testPinnedSocketSwap());
         addTestCase("a socket replaced by a link after the check is not used", \testPinnedSocketLeafSwap());
         addTestCase("a sandbox refuses raw datasources by default", \testRawDefault());
@@ -236,6 +237,33 @@ string sub open_desc(hash<auto> c) {
         assertNeq("NETWORK-ACCESS-DENIED", sandboxed(onlyPort(3306)).callFunction("open", c));
     }
 
+    #! sandboxed code that may not use uncontrolled APIs reaches the local server by TCP: the network policy decides
+    testLocalTcp() {
+        Socket server();
+        server.bind("127.0.0.1:0", True);
+        server.listen();
+        on_exit server.close();
+        int port = server.getSocketInfo().port;
+        foreach *string host in ((NOTHING, "", "localhost")) {
+            hash<auto> c = dummy({"host": host, "port": port});
+            SandboxManager sm = onlyPort(port);
+            sm.setFilesystemDefaultPolicy(False);
+            assertEq("DBI:MYSQL:CONNECT-ERROR", viaFixture(server, sm, c), sprintf("host %y", host));
+            assertEq("NETWORK-ACCESS-DENIED", sandboxed(onlyPort(port + 1)).callFunction("open", c),
+                sprintf("host %y, another port", host));
+            SandboxManager deny_lo = denyTestNet();
+            deny_lo.addNetworkDeniedIPRange("127.0.0.0/8");
+            deny_lo.addNetworkDeniedIPRange("::1/128");
+            assertEq("NETWORK-ACCESS-DENIED", sandboxed(deny_lo).callFunction("open", c),
+                sprintf("host %y, this host denied", host));
+            # the default port of the driver, not the one of the process
+            setenv("MYSQL_TCP_PORT", string(port));
+            assertEq("NETWORK-ACCESS-DENIED", sandboxed(onlyPort(port)).callFunction("open", c - "port"),
+                sprintf("host %y, no port", host));
+            unsetenv("MYSQL_TCP_PORT");
+        }
+    }
+
     #! the program that the child process runs for testSocket()
     const SocketChild = "%%modern
 %%requires mysql
@@ -247,6 +275,15 @@ sm.setFilesystemDefaultPolicy(True);
 %%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
 sm.setRawDatasourcePolicy(True);
 %%endif
+# other sandboxed code never uses the socket
+try {
+    call_object_method(sm, \"setUncontrolledApiPolicy\", True);
+} catch (hash<ExceptionInfo> ex) {
+    # an earlier Qore has no such policy
+    if (ex.err != \"METHOD-DOES-NOT-EXIST\") {
+        rethrow;
+    }
+}
 Program p(PO_NEW_STYLE);
 p.setSandboxManager(sm);
 p.parse(\"string sub open(*string host) { try { Datasource ds({\\\"type\\\": \\\"mysql\\\", \\\"user\\\": \\\"nobody\\\", \\\"pass\\\": \\\"nothing\\\", \\\"db\\\": \\\"nothing\\\", \\\"host\\\": host}); ds.open(); } catch (hash<ExceptionInfo> ex) { return ex.err; } return \\\"NONE\\\"; }\", \"child\");
@@ -269,6 +306,15 @@ sm.addFilesystemAllowedPath(%s, QSEC_READ | QSEC_WRITE);
 %%ifdef HAVE_SANDBOX_RAW_DATASOURCE_POLICY
 sm.setRawDatasourcePolicy(True);
 %%endif
+# other sandboxed code never uses the socket
+try {
+    call_object_method(sm, \"setUncontrolledApiPolicy\", True);
+} catch (hash<ExceptionInfo> ex) {
+    # an earlier Qore has no such policy
+    if (ex.err != \"METHOD-DOES-NOT-EXIST\") {
+        rethrow;
+    }
+}
 Program p(PO_NEW_STYLE);
 p.setSandboxManager(sm);
 p.parse(\"string sub open() { try { Datasource ds({\\\"type\\\": \\\"mysql\\\", \\\"user\\\": \\\"nobody\\\", \\\"pass\\\": \\\"nothing\\\", \\\"db\\\": \\\"nothing\\\"}); ds.open(); } catch (hash<ExceptionInfo> ex) { return ex.err + \\\": \\\" + ex.desc; } return \\\"NONE\\\"; }\", \"child\");

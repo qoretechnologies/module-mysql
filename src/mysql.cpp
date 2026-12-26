@@ -334,8 +334,21 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
     }
     // without a password, the client library uses the one in the environment of the process
     const char* password = ds->getPassword();
-    if (!password && !host_values) {
-        password = "";
+    if (!host_values) {
+        if (!password) {
+            password = "";
+        }
+        if (unix_socket) {
+            // not reached: the destination of such a connection is never a socket, see mysql_uses_socket()
+            assert(false);
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "a connection that cannot use the defaults of the process "
+                "cannot be made to a local socket");
+            return nullptr;
+        }
+        host = qore_mysql_get_tcp_host(host);
+        if (!port) {
+            port = MYSQL_PORT;
+        }
     }
 #if defined(HAVE_MYSQL_REAL_CONNECT_START) && defined(_QORE_HAS_CANCELLABLE_POLL)
     if (mysql_options(db, MYSQL_OPT_NONBLOCK, nullptr)) {
@@ -425,9 +438,18 @@ static bool mysql_host_is_socket(const char* host) {
     return !host || !*host || !strcmp(host, "localhost");
 }
 
+//! Determines if a connection of the datasource is made to the UNIX socket
+/** @return 0 for OK, -1 if an exception was raised
+*/
+static int mysql_uses_socket(const Datasource* ds, bool& socket, ExceptionSink* xsink) {
+    socket = mysql_host_is_socket(ds->getHostName());
+    // a connection without values of the process is made by TCP only, see qore_mysql_restrict_login()
+    return socket ? qore_mysql_check_chooser(ds, socket, xsink) : 0;
+}
+
 //! Returns the destination that the client library connects to for a datasource, for the sandbox (qore#5747)
 /** A connection without a host or with the host \c localhost connects to the UNIX socket (\c MYSQL_UNIX_PORT or the
-    library's default), any other host by TCP to the port of the datasource or the default port; the driver reads no
+    library's default) unless it cannot use values of the process, any other host by TCP to the port of the datasource or the default port; the driver reads no
     option file, which could name another destination.
 */
 static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xsink) {
@@ -439,7 +461,11 @@ static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xs
 #endif
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
     const char* host = ds->getHostName();
-    if (mysql_host_is_socket(host)) {
+    bool is_socket;
+    if (mysql_uses_socket(ds, is_socket, xsink)) {
+        return nullptr;
+    }
+    if (is_socket) {
         // an abstract socket is not a file that the filesystem policy can decide
         if (mysql_default_unix_socket[0] == '@') {
             xsink->raiseException("NETWORK-ACCESS-DENIED", "the MySQL connection uses an abstract UNIX socket "
@@ -447,13 +473,13 @@ static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xs
             return nullptr;
         }
         h->setKeyValue("socket", new QoreStringNode(mysql_default_unix_socket), xsink);
-    } else if (strstr(host, "://")) {
+    } else if (host && strstr(host, "://")) {
         // a connection handler plugin (MariaDB Connector/C), which chooses its own destinations
         xsink->raiseException("NETWORK-ACCESS-DENIED", "the MySQL connection uses a connection handler whose "
             "destinations cannot be checked against the sandbox");
         return nullptr;
     } else {
-        h->setKeyValue("host", new QoreStringNode(host), xsink);
+        h->setKeyValue("host", new QoreStringNode(qore_mysql_get_tcp_host(host)), xsink);
         h->setKeyValue("port", ds->getPort() ? ds->getPort() : MYSQL_PORT, xsink);
     }
     ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
@@ -484,9 +510,14 @@ static bool mysql_unreachable(MYSQL* db) {
 */
 static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode* checked, ExceptionSink* xsink) {
     const QoreHashNode* t = checked->size() == 1 ? checked->retrieveEntry(0).get<const QoreHashNode>() : nullptr;
-    const char* host = ds->getHostName();
     QoreValue socket = t ? t->getKeyValue("socket") : QoreValue();
-    if (!t || mysql_host_is_socket(host) != (socket.getType() == NT_STRING)) {
+    bool is_socket;
+    if (mysql_uses_socket(ds, is_socket, xsink)) {
+        mysql_close(db);
+        db = nullptr;
+        return -1;
+    }
+    if (!t || is_socket != (socket.getType() == NT_STRING)) {
         xsink->raiseException("NETWORK-ACCESS-DENIED", "the destination of the MySQL connection changed after it was "
             "checked against the sandbox");
         mysql_close(db);
