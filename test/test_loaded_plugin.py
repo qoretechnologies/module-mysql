@@ -66,6 +66,30 @@ __attribute__((visibility("default"))) struct method _mysql_client_plugin_declar
 };
 """
 
+# MariaDB Connector/C 3.4 and later demands TLS and verifies the server by default, which the listener of this script does
+# not offer; the driver has no option for it, so that this library, which is loaded before, changes the default
+NO_TLS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <mysql.h>
+
+__attribute__((visibility("default"))) MYSQL* STDCALL mysql_init(MYSQL* mysql) {
+    MYSQL* (STDCALL *init)(MYSQL*);
+    *(void**)&init = dlsym(RTLD_NEXT, "mysql_init");
+    if (!init) {
+        return 0;
+    }
+    mysql = init(mysql);
+#ifdef MARIADB_PACKAGE_VERSION
+    if (mysql) {
+        my_bool verify = 0;
+        mysql_options(mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+    }
+#endif
+    return mysql;
+}
+"""
+
 PROGRAM = r"""
 %modern
 %requires mysql
@@ -81,6 +105,16 @@ try {
     printf("%s: %s\n", ex.err, ex.desc);
 }
 """
+
+
+def library_options():
+    """Return the linker options for the client library."""
+    for name in ("mariadb_config", "mysql_config"):
+        try:
+            return shlex.split(subprocess.run([name, "--libs"], check=True, capture_output=True, text=True).stdout)
+        except FileNotFoundError:
+            pass
+    return ["-lmysqlclient" if os.environ.get("MySQL_INCLUDE_DIR") else "-lmariadb"]
 
 
 def include_options():
@@ -161,11 +195,18 @@ class LoadedPluginTest(unittest.TestCase):
                     .replace("@SIZE@", str(len(ANSWER))))
         subprocess.run(["cc", "-shared", "-fPIC", "-o", os.path.join(cls.temp.name, METHOD + ".so"), source]
                        + include_options(), check=True)
+        source = os.path.join(cls.temp.name, "no_tls.c")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(NO_TLS)
+        cls.no_tls = os.path.join(cls.temp.name, "no_tls.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", cls.no_tls, source] + include_options()
+                       + ["-Wl,--no-as-needed"] + library_options() + ["-ldl"], check=True)
 
     def connect(self, option, loaded):
         # MySQL's client library and MariaDB Connector/C have their own names for the directory
         env = dict(os.environ, TEST_OPTION=option, LIBMYSQL_PLUGIN_DIR=self.temp.name, MARIADB_PLUGIN_DIR=self.temp.name)
         env.pop("LIBMYSQL_PLUGINS", None)
+        env["LD_PRELOAD"] = ":".join(filter(None, (env.get("LD_PRELOAD"), self.no_tls)))
         if loaded:
             env["LIBMYSQL_PLUGINS"] = METHOD
         with Server() as server:
@@ -183,6 +224,7 @@ class LoadedPluginTest(unittest.TestCase):
 
     def test_loaded_is_not_used(self):
         output, server = self.connect("yes", True)
+        self.assertNotIn("SSL", output)
         self.assertNotEqual(ANSWER, server.answer)
         # MariaDB Connector/C can refuse the method when the server asks for it
         self.assertRegex(output, r"^DBI:MYSQL:(OPTION|CONNECT)-ERROR: ")
