@@ -1909,6 +1909,17 @@ int QoreMysqlBindGroup::parse(const QoreListNode* args, ExceptionSink* xsink) {
     return 0;
 }
 
+//! raises the exception for a statement whose result columns MyResult::set() could not read
+static void qore_mysql_raise_column_error(const Datasource& ds, MYSQL_STMT* stmt, ExceptionSink* xsink) {
+    if (mysql_stmt_errno(stmt)) {
+        MysqlDiagnostic(ds, stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+        return;
+    }
+    // the client library gave no description and reported no error
+    xsink->raiseException("DBI:MYSQL:ERROR", "the client library did not describe the %u columns of the result",
+        mysql_stmt_field_count(stmt));
+}
+
 QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
     ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
 
@@ -1937,7 +1948,7 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
 
         MyResult tmpres(mydata, ds->getQoreEncoding());
         if (tmpres.set(tmp_stmt)) {
-            MysqlDiagnostic(*ds, tmp_stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+            qore_mysql_raise_column_error(*ds, tmp_stmt, xsink);
             return nullptr;
         }
         // don't even execute the statement if there is no result data
@@ -1997,7 +2008,7 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
 
 int QoreMysqlBindGroup::setResult(ExceptionSink* xsink) {
     if (myres.set(stmt)) {
-        MysqlDiagnostic(*ds, stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+        qore_mysql_raise_column_error(*ds, stmt, xsink);
         return -1;
     }
     return 0;

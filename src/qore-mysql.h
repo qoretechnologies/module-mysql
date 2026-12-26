@@ -136,8 +136,8 @@ public:
    }
 
    //! copies the description of the statement's result columns; a statement without a result has none
-   /** @return 0 = OK, -1 = the statement has result columns, but the client library did not describe them; the error is
-       in the statement
+   /** @return 0 = OK, -1 = the statement has result columns, but the client library did not describe them; the statement
+       has the error, if the library reported one
    */
    DLLLOCAL int set(MYSQL_STMT* stmt) {
       reset();
@@ -687,6 +687,9 @@ protected:
     DLLLOCAL int execIntern(ExceptionSink* xsink);
 
     //! reads the description of the statement's result columns; returns -1 = error, 0 = OK
+    /** After an error, the result of a statement that was executed stays unread on the connection, which runs no other
+        command until the statement is closed
+    */
     DLLLOCAL int setResult(ExceptionSink* xsink);
 
     DLLLOCAL int getDataRows(QoreListNode& l, ExceptionSink* xsink, int max = -1);
