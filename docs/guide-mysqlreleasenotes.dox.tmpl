@@ -4,9 +4,7 @@
 
     @tableofcontents
 
-    @section mysql2_3 mysql Driver Version 2.3
-    - a lost reply to a commit sets \c commit_outcome_unknown in the exception argument
-      (see @ref mysql_commit_outcome, <a href="https://github.com/qoretechnologies/qore/issues/9796">issue 9796</a>)
+    @section mysql2_4 mysql Driver Version 2.4
     - added the \c no-process-defaults option: the login uses only the user name and password of the datasource, and no
       value of the process (see @ref mysql_process_defaults)
     - a connection that sandboxed code configured always uses only the user name and password of its datasource;
@@ -17,6 +15,10 @@
     - \c SQLStatement::describe() returns an empty hash for a statement without result columns, as with the other
       drivers, instead of raising \c DBI:MYSQL-DESCRIBE-ERROR (see @ref mysqlcapabilitiesguide)
       (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
+
+    @section mysql2_3 mysql Driver Version 2.3
+    - a lost reply to a commit sets \c commit_outcome_unknown in the exception argument
+      (see @ref mysql_commit_outcome, <a href="https://github.com/qoretechnologies/qore/issues/9796">issue 9796</a>)
 
     @section mysql2_2 mysql Driver Version 2.2
     - the driver declares that none of its options chooses the connection target, so code in a sandbox that only

@@ -1,9 +1,14 @@
 -----------
+Version 2.4
+-----------
+
+* SQLStatement::describe() returns an empty hash for a statement without result columns (qore#10030).
+
+-----------
 Version 2.3
 -----------
 
 * Mark an unknown commit outcome in the exception argument (qore#9796).
-* SQLStatement::describe() returns an empty hash for a statement without result columns (qore#10030).
 
 -----------
 Version 2.2
