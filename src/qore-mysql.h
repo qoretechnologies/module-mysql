@@ -527,10 +527,17 @@ public:
         mysql_close(db);
     }
 
-    DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, const QoreString& str, ExceptionSink* xsink) {
+    //! makes the lost connection again and replaces the statement handle with one of the new connection
+    /** @return 0 for OK, -1 if an exception was raised; a transaction in progress is lost, which is an error also when
+        there is a new connection
+    */
+    DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, ExceptionSink* xsink) {
         // throw an exception if a transaction is in progress
-        if (wasInTransaction(ds))
-            xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR", "connection to MySQL database server lost while in a transaction; transaction has been lost");
+        if (wasInTransaction(ds)) {
+            // the argument has the error of the statement that found the connection lost
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", MysqlDiagnostic(*ds, stmt).arg(xsink),
+                "connection to MySQL database server lost while in a transaction; transaction has been lost");
+        }
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
         // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
@@ -567,14 +574,7 @@ public:
         // reinitialize statement
         mysql_stmt_close(stmt);
         stmt = stmt_init(xsink);
-        if (!stmt)
-            return -1;
-
-        // prepare the statement for execution (again)
-        if (mysql_stmt_prepare(stmt, str.getBuffer(), str.strlen()))
-            return -1;
-
-        return 0;
+        return stmt ? 0 : -1;
     }
 
     DLLLOCAL int commit() {

@@ -282,7 +282,8 @@ printf("%s\n%d\n", config.host, config.port ?? 3306);
             return
         error, code, state, diagnostic, marker = status.split()
         if api == "prepare":
-            self.assertEqual("DBI:MYSQL:STATEMENT-ERROR", error)
+            # the driver connects again when a prepare fails, and reports the transaction that is lost with it
+            self.assertEqual("DBI:MYSQL:CONNECTION-ERROR", error)
         elif api in ("dbi", "auto"):
             self.assertEqual("DBI:MYSQL:" + command + "-ERROR", error)
         else:

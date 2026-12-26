@@ -31,12 +31,14 @@
     through its descriptor (a \c /proc/self/fd/ path, which therefore appears in its error messages); a socket name
     that is then a symbolic link is refused with \c FILESYSTEM-ACCESS-DENIED.
 
-    The driver reconnects by itself when it prepares a statement on a connection that the server closed (the client
-    library's automatic reconnect is not used).  In a %Qore version that checks such reconnects
-    (\c QORE_HAS_DBI_CHECK_RECONNECT), the reconnect is checked first with the sandbox policies in force at that time,
-    as an open of the connection is: the raw datasource policy of the code that chose the connection, and the network
-    and filesystem policy against the destination that was checked when the connection was opened.  A refused
-    reconnect makes no connection: the operation raises the denial (\c DATASOURCE-ACCESS-DENIED,
+    The driver reconnects by itself when it prepares a statement on a connection that was lost (the client library's
+    automatic reconnect is not used).  If statements were already executed in a transaction on the lost connection, the
+    operation raises \c DBI:MYSQL:CONNECTION-ERROR, as they are lost.  A lost connection is an error of any other
+    operation, such as the execution of a statement that is already prepared, or a commit.  In a %Qore version that
+    checks such reconnects (\c QORE_HAS_DBI_CHECK_RECONNECT), the reconnect is checked first with the sandbox policies
+    in force at that time, as an open of the connection is: the raw datasource policy of the code that chose the
+    connection, and the network and filesystem policy against the destination that was checked when the connection was
+    opened.  A refused reconnect makes no connection: the operation raises the denial (\c DATASOURCE-ACCESS-DENIED,
     \c NETWORK-ACCESS-DENIED or \c FILESYSTEM-ACCESS-DENIED) and the connection is aborted, so that the next use of the
     datasource opens it again, which is checked again.  A connection that was opened while no sandbox restricted it,
     which a sandbox restricts now, is never reconnected by the driver, as its destination was never checked.

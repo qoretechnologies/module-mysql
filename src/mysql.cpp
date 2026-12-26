@@ -1733,22 +1733,30 @@ int QoreMysqlBindGroup::prepare(bool unsupported_ok, ExceptionSink* xsink) {
       return -1;
    }
    stmt = mydata->stmt_init(xsink);
-   if (!stmt)
+   if (!stmt) {
       return -1;
+   }
 
-   if (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
+   bool reconnected = false;
+   while (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
       // read the error from the statement; a client-side statement error is not reported on the
       // connection at all
       int en = mysql_stmt_errno(stmt);
-      if (en != CR_SERVER_GONE_ERROR) {
-         if (en == ER_UNSUPPORTED_PS && unsupported_ok)
-            return 1;
-         MysqlDiagnostic(*ds, stmt).raiseNumbered(xsink, "DBI:MYSQL:STATEMENT-ERROR");
-         return -1;
+      // the request could not be sent, or its reply was lost, which is the only error of a lost connection that
+      // libmysqlclient reports; nothing has been executed in either case
+      if (!reconnected && (en == CR_SERVER_GONE_ERROR || en == CR_SERVER_LOST)) {
+         if (qore_check_cancel(xsink) || mydata->reconnect(ds, stmt, xsink)) {
+            return -1;
+         }
+         // prepare the statement again on the new connection
+         reconnected = true;
+         continue;
       }
-
-      if (mydata->reconnect(ds, stmt, *str, xsink))
-         return -1;
+      if (en == ER_UNSUPPORTED_PS && unsupported_ok) {
+         return 1;
+      }
+      MysqlDiagnostic(*ds, stmt).raiseNumbered(xsink, "DBI:MYSQL:STATEMENT-ERROR");
+      return -1;
    }
 
    return 0;

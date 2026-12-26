@@ -17,8 +17,8 @@
     destination checked when the connection was opened.  A refused reconnect makes no connection, raises the denial
     and aborts the connection, so that the next use reopens it through Datasource::open(), which checks it again.
 
-    The connection is dropped with \c KILL from a second, unrestricted connection; the first operation afterwards
-    fails with the lost connection, and the next one, which reconnects, is checked.  The datasources are opened by code
+    The connection is dropped with \c KILL from a second, unrestricted connection; the next operation, which
+    reconnects, is checked.  The datasources are opened by code
     that a sandbox governs and returned to the test, which then tightens the policy of the sandbox in place.
 
     Needs a MySQL or MariaDB server (\c QORE_DB_CONNSTR_MYSQL) and a Qore that checks DBI connections against the
@@ -27,6 +27,9 @@
 class MysqlReconnectSandboxTest inherits QUnit::Test {
     public {
         const ConnIdSql = "select connection_id() as id";
+
+        #! CR_SERVER_GONE_ERROR and CR_SERVER_LOST
+        const LostCodes = (2006, 2013);
     }
 
     private {
@@ -44,6 +47,9 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         addTestCase("a reconnect after the raw datasource policy was revoked", \testRawPolicyRevoked());
         addTestCase("a connection opened without checked destinations", \testUncheckedAtOpen());
         addTestCase("a connection that no sandbox restricts", \testUnrestricted());
+        addTestCase("a connection lost in a transaction", \testTransaction());
+        addTestCase("a connection lost before an execute or a commit", \testExecuteCommit());
+        addTestCase("a statement with an error on the new connection", \testStatementError());
         set_return_value(main());
     }
 
@@ -147,14 +153,12 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         return ds.selectRow(ConnIdSql).id;
     }
 
-    #! kills the connection of the datasource from the unrestricted connection, and checks that the next operation
-    #! on it fails with the lost connection, so that the operation after it reconnects; returns the killed id
+    #! kills the connection of the datasource from the unrestricted connection, so that the next operation on it
+    #! reconnects; returns the killed id
     int drop(Datasource ds) {
         int id = MysqlReconnectSandboxTest::connId(ds);
         ctl.exec("kill %v", id);
-        # the server shuts the socket down before KILL returns: this operation reads the closed connection
-        string err = MysqlReconnectSandboxTest::error(sub () { MysqlReconnectSandboxTest::connId(ds); });
-        assertEq("DBI:MYSQL:STATEMENT-ERROR", err, "the first operation after KILL reads the lost connection");
+        # the server shuts the socket down before KILL returns: the next operation reads the closed connection
         return id;
     }
 
@@ -266,5 +270,136 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
                 assertNeq(id, new_id, label);
             }
         }
+    }
+
+    #! creates a table with one int column and returns its name
+    string createTable() {
+        string name = "qore_reconnect_" + get_random_bytes(8).toHex();
+        ctl.exec("create table " + name + " (id int) engine=innodb");
+        return name;
+    }
+
+    #! returns the values in the table that are committed
+    list<auto> getValues(string table) {
+        return ctl.select("select id from " + table + " order by id").id;
+    }
+
+    #! returns a datasource that is not in autocommit mode
+    Datasource openPlain() {
+        Datasource ds(getConfig());
+        ds.open();
+        return ds;
+    }
+
+    testTransaction() {
+        string table = createTable();
+        on_exit ctl.exec("drop table " + table);
+        hash<string, code> ops = {
+            "exec": sub (Datasource ds) { ds.exec("insert into " + table + " values (2)"); },
+            "select": sub (Datasource ds) { MysqlReconnectSandboxTest::connId(ds); },
+            "statement": sub (Datasource ds) {
+                SQLStatement stmt(ds);
+                on_exit stmt.close();
+                stmt.prepare("insert into " + table + " values (2)");
+                stmt.exec();
+            },
+        };
+        foreach hash<auto> i in (ops.pairIterator()) {
+            Datasource ds = openPlain();
+            on_exit {
+                ds.rollback();
+                ds.close();
+            }
+            ds.exec("insert into " + table + " values (1)");
+            int id = drop(ds);
+            hash<ExceptionInfo> ex;
+            try {
+                i.value(ds);
+            } catch (hash<ExceptionInfo> ex0) {
+                ex = ex0;
+            }
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", ex.err, i.key + ": the lost transaction is an error");
+            assertTrue(inlist(ex.arg.alterr_code, LostCodes), sprintf("%s: %y", i.key, ex.arg));
+            assertEq(Type::String, ex.arg.alterr.type(), i.key);
+            ds.rollback();
+            assertEq((), getValues(table), i.key);
+            auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+            assertEq(Type::Int, new_id.type(), sprintf("%s: usable after the rollback: %y", i.key, new_id));
+            assertNeq(id, new_id, i.key);
+        }
+
+        # a transaction in which only rows were read, for example to lock them
+        Datasource ds = openPlain();
+        on_exit {
+            ds.rollback();
+            ds.close();
+        }
+        ds.beginTransaction();
+        drop(ds);
+        assertEq("DBI:MYSQL:CONNECTION-ERROR", MysqlReconnectSandboxTest::error(sub () {
+            MysqlReconnectSandboxTest::connId(ds);
+        }), "a transaction with a select");
+        ds.rollback();
+
+        # a transaction without a statement has lost nothing
+        int id = MysqlReconnectSandboxTest::connId(ds);
+        ctl.exec("kill %v", id);
+        ds.beginTransaction();
+        ds.exec("insert into " + table + " values (3)");
+        ds.commit();
+        assertEq((3,), getValues(table));
+    }
+
+    testExecuteCommit() {
+        string table = createTable();
+        on_exit ctl.exec("drop table " + table);
+        Datasource ds = openPlain();
+        on_exit {
+            ds.rollback();
+            ds.close();
+        }
+        ds.exec("insert into " + table + " values (1)");
+        drop(ds);
+        assertEq("DBI:MYSQL:COMMIT-ERROR", MysqlReconnectSandboxTest::error(sub () { ds.commit(); }));
+        assertEq((), getValues(table), "the commit is not repeated");
+        MysqlReconnectSandboxTest::error(sub () { ds.rollback(); });
+
+        # a statement that is prepared already is not executed on another connection
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("insert into " + table + " values (%v)");
+        stmt.exec(1);
+        stmt.commit();
+        assertEq((1,), getValues(table));
+        ds.beginTransaction();
+        stmt.prepare("insert into " + table + " values (%v)");
+        stmt.exec(2);
+        drop(ds);
+        assertNeq("NONE", MysqlReconnectSandboxTest::error(sub () { stmt.exec(3); }), "an execute is not repeated");
+        MysqlReconnectSandboxTest::error(sub () { stmt.rollback(); });
+        assertEq((1,), getValues(table));
+    }
+
+    testStatementError() {
+        Datasource ds = openPlain();
+        on_exit {
+            ds.rollback();
+            ds.close();
+        }
+        foreach string how in ("select", "exec") {
+            int id = drop(ds);
+            assertEq("DBI:MYSQL:STATEMENT-ERROR", MysqlReconnectSandboxTest::error(sub () {
+                call_object_method(ds, how, "select from where");
+            }), how + ": the error on the new connection is raised");
+            ds.rollback();
+            assertNeq(id, MysqlReconnectSandboxTest::connId(ds), how);
+        }
+
+        # a statement that some servers cannot prepare
+        string name = "qore_reconnect_" + get_random_bytes(8).toHex();
+        drop(ds);
+        ds.exec("create procedure " + name + "() select 1");
+        ds.exec("drop procedure " + name);
+        ds.commit();
     }
 }
