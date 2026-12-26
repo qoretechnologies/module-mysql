@@ -40,6 +40,10 @@
 #include "qore-mysql.h"
 
 #include <string.h>
+#include <memory>
+
+//! a plugin directory that cannot exist
+#define QORE_MYSQL_NO_PLUGIN_DIR "/dev/null/none"
 
 #ifdef _QORE_HAS_DATASOURCE_CHOOSER_CALLER_DOMAINS
 //! Returns true if sandboxed code, or code acting for it, made an entry of the record of a datasource
@@ -120,6 +124,28 @@ static inline const char* qore_mysql_get_tcp_host(const char* host) {
     return host && *host ? host : "127.0.0.1";
 }
 
+#ifndef HAVE_MARIADB_OPT_RESTRICTED_AUTH
+//! Returns the name of a loaded login method that uses other values than the user name and password, or nullptr
+/** The client library uses a plugin that is loaded already whatever the plugin directory is: it can be named by
+    LIBMYSQL_PLUGINS or have been loaded for another connection.
+*/
+static inline const char* qore_mysql_get_loaded_method() {
+    // looking for a plugin that is not loaded sets an error in the handle
+    std::unique_ptr<MYSQL, decltype(&mysql_close)> db(mysql_init(nullptr), mysql_close);
+    if (!db || mysql_options(db.get(), MYSQL_PLUGIN_DIR, QORE_MYSQL_NO_PLUGIN_DIR)) {
+        return "unknown";
+    }
+    for (const char* name : {"auth_gssapi_client", "dialog", "authentication_kerberos_client",
+            "authentication_ldap_sasl_client", "authentication_oci_client", "authentication_openid_connect_client",
+            "authentication_webauthn_client", "authentication_fido_client", "authentication_windows_client"}) {
+        if (mysql_client_find_plugin(db.get(), name, MYSQL_CLIENT_AUTHENTICATION_PLUGIN)) {
+            return name;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 //! Prepares a handle for a login that has only the values of the datasource
 /** The client library chooses the login method that the server names; only those that use nothing but the user name and
     password of the connection are permitted.
@@ -165,7 +191,13 @@ static inline int qore_mysql_restrict_login(MYSQL* db, const Datasource* ds, Exc
 #else
     // the login methods that use other values than the user name and password are in plugins, which are not found in a
     // directory that cannot exist
-    int rc = mysql_options(db, MYSQL_PLUGIN_DIR, "/dev/null/none");
+    if (const char* method = qore_mysql_get_loaded_method()) {
+        xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the connection cannot use the defaults of the process, but "
+            "the process has loaded the login method '%s' into the client library, where the server could ask for it",
+            method);
+        return -1;
+    }
+    int rc = mysql_options(db, MYSQL_PLUGIN_DIR, QORE_MYSQL_NO_PLUGIN_DIR);
 #endif
     if (rc) {
         xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not limit the login methods of a connection that cannot "

@@ -85,8 +85,12 @@
       (\c mysql_native_password, \c mysql_old_password, \c mysql_clear_password, \c client_ed25519,
       \c sha256_password, \c caching_sha2_password and \c parsec); a server that asks for another one, such as
       \c auth_gssapi_client or \c dialog, gets an error of the client library.  With a client library without the
-      \c MARIADB_OPT_RESTRICTED_AUTH option, no login method is loaded from a plugin file instead; a plugin that
-      another connection of the process has loaded already is still found.
+      \c MARIADB_OPT_RESTRICTED_AUTH option, no login method is loaded from a plugin file instead.  Such a client
+      library still uses a plugin that is loaded already, so \c DBI:MYSQL:OPTION-ERROR is raised if the process has
+      loaded a known login method that asks the terminal or uses a login of the process, for example with
+      \c LIBMYSQL_PLUGINS or for another connection.  A method that is loaded between this check and the login, or that
+      has another name, is not noticed: do not load such plugins in a process that makes connections for sandboxed
+      code.
     - no local file is sent to the server.  This holds for every connection of a driver with native bulk load, which
       sends only the data of its own bulk load.
 
