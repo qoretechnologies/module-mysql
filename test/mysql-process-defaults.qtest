@@ -263,6 +263,8 @@ Datasource sub create(hash<auto> conf) {
 
     globalSetUp() {
         setenv("MYSQL_PWD", EnvPassword);
+        # MariaDB Connector/C 3.4 and later refuses a server without TLS, such as the listener here, unless this is set
+        setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", "1");
         File f();
         f.open2(tmp.path + "/mysqltestcreator.qm", O_CREAT | O_WRONLY | O_TRUNC, 0600);
         f.write(ModuleSource);
@@ -270,6 +272,7 @@ Datasource sub create(hash<auto> conf) {
 
     globalTearDown() {
         unsetenv("MYSQL_PWD");
+        unsetenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION");
     }
 
     #! returns a datasource that a module creates for the code of a Program
