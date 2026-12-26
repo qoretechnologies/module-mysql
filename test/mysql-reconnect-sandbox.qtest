@@ -126,12 +126,20 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     }
 
     #! returns a datasource opened by code that the sandbox governs
-    Datasource open(SandboxManager sm) {
+    /** It is not in autocommit mode, where the Qore library closes a lost connection, so that the driver has none to
+        make again.
+    */
+    Datasource open(SandboxManager sm, *hash<auto> options) {
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
-        p.parse("Datasource sub open(string c) { Datasource ds(c); ds.setAutoCommit(True); ds.open(); return ds; }",
-            "sandboxed");
-        return p.callFunction("open", connstr);
+        p.parse("Datasource sub open(hash<auto> h) { Datasource ds(h); ds.open(); return ds; }", "sandboxed");
+        return p.callFunction("open", getConfig(options));
+    }
+
+    #! returns the configuration of the test's datasource with the given options
+    hash<auto> getConfig(*hash<auto> options) {
+        hash<auto> h = parse_datasource(cast<string>(connstr));
+        return h + {"options": (h.options ?? {}) + options};
     }
 
     #! returns the server's id of the connection of the datasource
@@ -180,12 +188,14 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     }
 
     testAllowed() {
-        Datasource ds = open(MysqlReconnectSandboxTest::restricting());
-        on_exit ds.close();
-        int id = drop(ds);
-        auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
-        assertEq(Type::Int, new_id.type(), sprintf("reconnected: %y", new_id));
-        assertNeq(id, new_id, "a new connection");
+        foreach hash<auto> options in (({}, {"no-process-defaults": True})) {
+            Datasource ds = open(MysqlReconnectSandboxTest::restricting(), options);
+            on_exit ds.close();
+            int id = drop(ds);
+            auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+            assertEq(Type::Int, new_id.type(), sprintf("%y: reconnected: %y", options, new_id));
+            assertNeq(id, new_id, "a new connection");
+        }
     }
 
     testDenied() {
@@ -207,9 +217,6 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         on_exit ds.close();
         drop(ds);
         MysqlReconnectSandboxTest::denyAll(sm);
-        # in autocommit mode, every action of the statement commits, which fails on the lost connection before the
-        # statement is prepared
-        ds.setAutoCommit(False);
         SQLStatement stmt(ds);
         on_exit stmt.close();
         stmt.prepare(ConnIdSql);
@@ -246,13 +253,18 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     }
 
     testUnrestricted() {
-        Datasource ds(connstr);
-        ds.setAutoCommit(True);
-        ds.open();
-        on_exit ds.close();
-        int id = drop(ds);
-        auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
-        assertEq(Type::Int, new_id.type(), sprintf("reconnected: %y", new_id));
-        assertNeq(id, new_id, "a new connection");
+        foreach hash<auto> options in (({}, {"no-process-defaults": True}, {"no-process-defaults": "off"})) {
+            foreach bool autocommit in ((False, True)) {
+                Datasource ds(getConfig(options));
+                ds.setAutoCommit(autocommit);
+                ds.open();
+                on_exit ds.close();
+                int id = drop(ds);
+                auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+                string label = sprintf("%y, autocommit %y: %y", options, autocommit, new_id);
+                assertEq(Type::Int, new_id.type(), label);
+                assertNeq(id, new_id, label);
+            }
+        }
     }
 }

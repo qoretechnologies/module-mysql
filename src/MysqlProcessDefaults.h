@@ -81,10 +81,10 @@ static inline bool qore_mysql_is_sandboxed_chooser(const QoreDatasourceConnectCh
 static inline int qore_mysql_check_chooser(const Datasource* ds, bool& host_values, ExceptionSink* xsink) {
     host_values = false;
     {
-        // the code that configured the connection can also say so
-        ReferenceHolder<QoreHashNode> opts(ds->getOptionHash(), xsink);
+        // the code that configured the connection can also say so; Datasource::getOptionHash() has another form when
+        // the datasource is open, as it is when the driver connects again
         bool on;
-        if (qore_mysql_wants_no_process_defaults(*opts, on, xsink)) {
+        if (qore_mysql_wants_no_process_defaults(ds->getConnectOptions(), on, xsink)) {
             return -1;
         }
         if (on) {
