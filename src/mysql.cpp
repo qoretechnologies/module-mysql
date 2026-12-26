@@ -339,8 +339,8 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
             password = "";
         }
         if (unix_socket) {
-            // not reached: the destination of such a connection is never a socket, see mysql_uses_socket()
-            assert(false);
+            // the destination of such a connection is no socket (see mysql_uses_socket()), unless the policies of the
+            // code that chose the connection have changed since the destination was read
             xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "a connection that cannot use the defaults of the process "
                 "cannot be made to a local socket");
             return nullptr;
@@ -449,8 +449,8 @@ static int mysql_uses_socket(const Datasource* ds, bool& socket, ExceptionSink* 
 
 //! Returns the destination that the client library connects to for a datasource, for the sandbox (qore#5747)
 /** A connection without a host or with the host \c localhost connects to the UNIX socket (\c MYSQL_UNIX_PORT or the
-    library's default) unless it cannot use values of the process, any other host by TCP to the port of the datasource or the default port; the driver reads no
-    option file, which could name another destination.
+    library's default) unless it cannot use values of the process, any other host by TCP to the port of the datasource
+    or the default port; the driver reads no option file, which could name another destination.
 */
 static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xsink) {
 #ifdef _WIN32

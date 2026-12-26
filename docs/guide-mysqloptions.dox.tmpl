@@ -33,15 +33,19 @@
 
     The driver reconnects by itself when it prepares a statement on a connection that was lost (the client library's
     automatic reconnect is not used).  If statements were already executed in a transaction on the lost connection, the
-    operation raises \c DBI:MYSQL:CONNECTION-ERROR, as they are lost.  A lost connection is an error of any other
-    operation, such as the execution of a statement that is already prepared, or a commit.  In a %Qore version that
-    checks such reconnects (\c QORE_HAS_DBI_CHECK_RECONNECT), the reconnect is checked first with the sandbox policies
-    in force at that time, as an open of the connection is: the raw datasource policy of the code that chose the
-    connection, and the network and filesystem policy against the destination that was checked when the connection was
-    opened.  A refused reconnect makes no connection: the operation raises the denial (\c DATASOURCE-ACCESS-DENIED,
-    \c NETWORK-ACCESS-DENIED or \c FILESYSTEM-ACCESS-DENIED) and the connection is aborted, so that the next use of the
-    datasource opens it again, which is checked again.  A connection that was opened while no sandbox restricted it,
-    which a sandbox restricts now, is never reconnected by the driver, as its destination was never checked.
+    operation raises \c DBI:MYSQL:CONNECTION-ERROR, as they are lost.  Without such a transaction, the state of the lost
+    session is gone without an error: locks, also those that a \c SELECT took (such as with \c GET_LOCK()), temporary
+    tables, and settings made with \c SET.  If a time limit of the client library ends the wait for the server at the
+    prepare, the statement is prepared once more on the new connection, so that the operation can take twice as long.
+    A lost connection is an error of any other operation, such as the execution of a statement that is already
+    prepared, or a commit. In a %Qore version that checks such reconnects (\c QORE_HAS_DBI_CHECK_RECONNECT), the
+    reconnect is checked first with the sandbox policies in force at that time, as an open of the connection is: the
+    raw datasource policy of the code that chose the connection, and the network and filesystem policy against the
+    destination that was checked when the connection was opened. A refused reconnect makes no connection: the operation
+    raises the denial (\c DATASOURCE-ACCESS-DENIED, \c NETWORK-ACCESS-DENIED or \c FILESYSTEM-ACCESS-DENIED) and the
+    connection is aborted, so that the next use of the datasource opens it again, which is checked again. A connection
+    that was opened while no sandbox restricted it, which a sandbox restricts now, is never reconnected by the driver,
+    as its destination was never checked.
 
     The connection is checked against the policy of the code that chose it.  In a %Qore version with DBI destination
     options (\c QORE_HAVE_DBI_DESTINATION_OPTIONS), the driver declares which of its options choose the
