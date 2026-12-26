@@ -2554,11 +2554,7 @@ QoreColumnarResult* QoreMysqlPreparedStatement::fetchColumnar(int rows, Exceptio
 #endif
 
 QoreHashNode* QoreMysqlBindGroup::describe(ExceptionSink *xsink) {
-   if (!myres) {
-      xsink->raiseException("DBI:MYSQL-DESCRIBE-ERROR", "call SQLStatement::next() before calling SQLStatement::describe()");
-      return 0;
-   }
-
+   // a statement without result columns is described with an empty hash, as with the other drivers (qore#10030)
    // set up hash for row
    ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
    QoreString namestr("name");

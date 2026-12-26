@@ -36,6 +36,10 @@
     and is closed afterwards, so the connection can run other commands; a statement that has been run is described
     from its result set.
 
+    A statement without result columns, such as an \c INSERT, is described with an empty hash.  The server does not
+    give the columns of the result of some statements, such as a \c CALL of a procedure that returns rows, before they
+    are run: such a statement is described with an empty hash until it is run.
+
     @section mysqlcapabilitiescolumnar Columnar Results
 
     When built against a %Qore library with columnar DBI support, the driver implements
