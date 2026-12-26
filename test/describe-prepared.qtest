@@ -1,0 +1,224 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+#
+# Copyright 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires qore >= 3.0
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires mysql
+
+%exec-class PreparedDescriptionTest
+
+#! verifies that SQLStatement::describe() gives the result columns of a prepared statement without running it
+/** Only temporary tables and a procedure with a name of its own, which is dropped, are used
+*/
+public class PreparedDescriptionTest inherits QUnit::Test {
+    public {
+        const TableName = "qore_mysql_describe_prepared";
+    }
+
+    private {
+        *string connstr;
+    }
+
+    constructor() : Test("PreparedDescriptionTest", "1.0", \ARGV) {
+        connstr = ENV.QORE_DB_CONNSTR_MYSQL ?? shift ARGV;
+
+        addTestCase("a statement without result columns", \noColumnsTest());
+        addTestCase("a query", \queryTest());
+        addTestCase("a call", \callTest());
+        addTestCase("another text on the same statement", \otherTextTest());
+        addTestCase("a statement that is run repeatedly", \repeatedRunTest());
+        addTestCase("a column of another type in each run", \changedTypeTest());
+        addTestCase("an invalid statement", \invalidTest());
+
+        set_return_value(main());
+    }
+
+    #! returns an open datasource with an empty temporary table, skipping the test when no server is configured
+    private Datasource getDatasource() {
+        if (!connstr.val()) {
+            testSkip("no MySQL connection; set QORE_DB_CONNSTR_MYSQL");
+        }
+        Datasource ds;
+        try {
+            ds = new Datasource(cast<string>(connstr));
+            if (ds.getDriverName() != "mysql") {
+                testSkip(sprintf("connection is for the %y driver, not mysql", ds.getDriverName()));
+            }
+            ds.open();
+        } catch (hash<ExceptionInfo> ex) {
+            testSkip("no MySQL connection: " + ex.err + ": " + ex.desc);
+        }
+        ds.execRaw(sprintf("create temporary table %s (id int not null, txt varchar(20), amount decimal(10,2), "
+            "fraction double, data blob, day date)", TableName));
+        return ds;
+    }
+
+    private int count(Datasource ds) {
+        return ds.selectRow(sprintf("select count(*) as n from %s", TableName)).n;
+    }
+
+    noColumnsTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(sprintf("insert into %s (id) values (%%v)", TableName), 42);
+        assertEq({}, stmt.describe());
+        assertEq({}, stmt.describe());
+        assertEq(0, count(ds), "the described insert was not run");
+
+        # the value bound before the description is used
+        stmt.exec();
+        assertEq(1, stmt.affectedRows());
+        assertEq({}, stmt.describe(), "after the insert was run");
+        stmt.close();
+        assertEq(42, ds.selectRow(sprintf("select id from %s", TableName)).id);
+
+        foreach string sql in (
+            sprintf("update %s set id = 1", TableName),
+            sprintf("delete from %s", TableName),
+        ) {
+            stmt.prepare(sql);
+            assertEq({}, stmt.describe(), sql);
+            stmt.close();
+            assertEq(42, ds.selectRow(sprintf("select id from %s", TableName)).id, sql);
+        }
+    }
+
+    queryTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+        ds.exec(sprintf("insert into %s (id, txt) values (42, 'x')", TableName));
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(sprintf("select * from %s where id = %%v", TableName));
+        hash<auto> meta = stmt.describe();
+        assertEq(meta, stmt.describe());
+        assertEq(("id", "txt", "amount", "fraction", "data", "day"), keys meta);
+        assertEq(NT_INT, meta.id.type);
+        assertFalse(meta.id.nullable);
+        assertEq(NT_STRING, meta.txt.type);
+        assertTrue(meta.txt.nullable);
+        assertEq(NT_NUMBER, meta.amount.type);
+        assertEq(NT_FLOAT, meta.fraction.type);
+        assertEq(NT_BINARY, meta.data.type);
+        assertEq(NT_DATE, meta.day.type);
+
+        stmt.bind(42);
+        stmt.exec();
+        assertEq(keys meta, keys stmt.describe());
+        assertEq("x", stmt.fetchRows(-1)[0].txt);
+    }
+
+    #! the server gives the columns of the result of a call only when it runs
+    callTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+        # a name of its own, so that tests running at the same time do not share the procedure
+        string proc = sprintf("%s_%d_%d", TableName, getpid(), now_us().durationMicroseconds() % 1000000);
+        ds.execRaw(sprintf("create procedure %s() begin insert into %s (id) values (7); select id, txt from %s; end",
+            proc, TableName, TableName));
+        on_exit ds.execRaw("drop procedure if exists " + proc);
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(sprintf("call %s()", proc));
+        assertEq({}, stmt.describe());
+        assertEq({}, stmt.describe());
+        assertEq(0, count(ds), "the described call was not run");
+
+        stmt.exec();
+        assertEq(("id", "txt"), keys stmt.describe(), "the call was run");
+        assertEq(({"id": 7, "txt": NULL},), stmt.fetchRows(-1));
+        stmt.close();
+        assertEq(1, count(ds));
+    }
+
+    otherTextTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+        ds.exec(sprintf("insert into %s (id, txt) values (1, 'one')", TableName));
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(sprintf("select id, txt, day from %s", TableName));
+        assertEq(("id", "txt", "day"), keys stmt.describe());
+
+        stmt.prepareRaw(sprintf("select txt as a_much_longer_column_name_than_before from %s", TableName));
+        assertEq(("a_much_longer_column_name_than_before",), keys stmt.describe());
+
+        # from a statement with columns to one without, and back
+        stmt.prepare(sprintf("delete from %s", TableName));
+        assertEq({}, stmt.describe());
+        stmt.prepare(sprintf("select id from %s", TableName));
+        assertEq(("id",), keys stmt.describe());
+        assertEq(({"id": 1},), stmt.fetchRows(-1));
+    }
+
+    repeatedRunTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+        ds.exec(sprintf("insert into %s (id, txt) values (1, 'one'), (2, 'two')", TableName));
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare(sprintf("select id, txt from %s where id = %%v", TableName), 1);
+        foreach int id in (1, 2, 1) {
+            stmt.bind(id);
+            stmt.exec();
+            assertEq(("id", "txt"), keys stmt.describe());
+            assertEq(({"id": id, "txt": id == 1 ? "one" : "two"},), stmt.fetchRows(-1));
+            assertEq(("id", "txt"), keys stmt.describe(), "after the rows were read");
+        }
+    }
+
+    #! the server can describe a column of a statement differently each time that the statement is run
+    changedTypeTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v as v, 'x' as x", 1);
+        foreach auto v in (1, "a string", 2, 1.5, "another") {
+            stmt.bind(v);
+            stmt.exec();
+            assertEq(("v", "x"), keys stmt.describe());
+            assertEq(({"v": v, "x": "x"},), stmt.fetchRows(-1));
+        }
+
+        # the rows of the first run are not read, so the statement is run again without being prepared again; from a
+        # number to a string is left out, as MySQL 8 keeps the parameter a number then
+        foreach list<auto> l in ((("first", 2, NT_INT), (1, 1.5, NT_FLOAT), ("a", "a longer string", NT_STRING))) {
+            stmt.prepare("select %v as v", l[0]);
+            stmt.exec();
+            stmt.bind(l[1]);
+            stmt.exec();
+            assertEq(l[2], stmt.describe().v.type, sprintf("%y", l));
+            assertEq(({"v": l[1]},), stmt.fetchRows(-1), sprintf("%y", l));
+        }
+    }
+
+    invalidTest() {
+        Datasource ds = getDatasource();
+        on_exit ds.rollback();
+
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        assertThrows("DBI:MYSQL:STATEMENT-ERROR", sub () {
+            stmt.prepare(sprintf("select missing_column from %s", TableName));
+            stmt.describe();
+        });
+        # the statement and the connection stay usable
+        stmt.prepare(sprintf("select id from %s", TableName));
+        assertEq(("id",), keys stmt.describe());
+    }
+}

@@ -14,6 +14,9 @@
       made by TCP, also to \c localhost (see @ref mysql_process_defaults)
     - the driver reconnects outside a transaction when the first statement after the loss of the connection is
       prepared, also with MySQL's client library; an error of that statement on the new connection is raised
+    - \c SQLStatement::describe() returns an empty hash for a statement without result columns, as with the other
+      drivers, instead of raising \c DBI:MYSQL-DESCRIBE-ERROR (see @ref mysqlcapabilitiesguide)
+      (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
 
     @section mysql2_2 mysql Driver Version 2.2
     - the driver declares that none of its options chooses the connection target, so code in a sandbox that only

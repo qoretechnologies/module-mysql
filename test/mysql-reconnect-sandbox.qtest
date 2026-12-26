@@ -46,6 +46,7 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         addTestCase("a reconnect of a prepared statement that the tightened policy denies", \testStatementDenied());
         addTestCase("a reconnect after the raw datasource policy was revoked", \testRawPolicyRevoked());
         addTestCase("a connection opened without checked destinations", \testUncheckedAtOpen());
+        addTestCase("a lost connection in autocommit mode", \testAutocommit());
         addTestCase("a connection that no sandbox restricts", \testUnrestricted());
         addTestCase("a connection lost in a transaction", \testTransaction());
         addTestCase("a connection lost before an execute or a commit", \testExecuteCommit());
@@ -132,14 +133,15 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     }
 
     #! returns a datasource opened by code that the sandbox governs
-    /** It is not in autocommit mode, where the Qore library closes a lost connection, so that the driver has none to
-        make again.
+    /** The driver makes a lost connection again itself only without autocommit: in autocommit mode, the Qore library can
+        close a connection that an operation finds lost, and the next use opens it again through Datasource::open()
     */
-    Datasource open(SandboxManager sm, *hash<auto> options) {
+    Datasource open(SandboxManager sm, *hash<auto> options, bool autocommit = False) {
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
-        p.parse("Datasource sub open(hash<auto> h) { Datasource ds(h); ds.open(); return ds; }", "sandboxed");
-        return p.callFunction("open", getConfig(options));
+        p.parse("Datasource sub open(hash<auto> h, bool ac) { Datasource ds(h); ds.setAutoCommit(ac); ds.open(); "
+            "return ds; }", "sandboxed");
+        return p.callFunction("open", getConfig(options), autocommit);
     }
 
     #! returns the configuration of the test's datasource with the given options
@@ -254,6 +256,33 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
         assertEq(Type::Int, new_id.type(), sprintf("reopened: %y", new_id));
         assertNeq(id, new_id, "a new connection");
+    }
+
+    #! in autocommit mode the connection is made again by the driver or by Datasource::open(), depending on the Qore
+    #! version: the policy in force then decides in both cases
+    testAutocommit() {
+        {
+            SandboxManager sm = MysqlReconnectSandboxTest::restricting();
+            Datasource ds = open(sm, NOTHING, True);
+            on_exit ds.close();
+            int id = drop(ds);
+            auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+            assertEq(Type::Int, new_id.type(), sprintf("connected again: %y", new_id));
+            assertNeq(id, new_id, "a new connection");
+        }
+
+        # restricted at open, and only after it
+        foreach SandboxManager sm in (MysqlReconnectSandboxTest::restricting(), MysqlReconnectSandboxTest::allowing()) {
+            Datasource ds = open(sm, NOTHING, True);
+            on_exit ds.close();
+            drop(ds);
+            MysqlReconnectSandboxTest::denyAll(sm);
+            foreach int i in (xrange(2)) {
+                auto rv = MysqlReconnectSandboxTest::reconnect(ds);
+                assertTrue(rv == "NETWORK-ACCESS-DENIED" || rv == "FILESYSTEM-ACCESS-DENIED",
+                    sprintf("the connection is refused: %y", rv));
+            }
+        }
     }
 
     testUnrestricted() {
