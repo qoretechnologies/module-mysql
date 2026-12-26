@@ -43,6 +43,7 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         addTestCase("a reconnect of a prepared statement that the tightened policy denies", \testStatementDenied());
         addTestCase("a reconnect after the raw datasource policy was revoked", \testRawPolicyRevoked());
         addTestCase("a connection opened without checked destinations", \testUncheckedAtOpen());
+        addTestCase("a lost connection in autocommit mode", \testAutocommit());
         addTestCase("a connection that no sandbox restricts", \testUnrestricted());
         set_return_value(main());
     }
@@ -126,12 +127,15 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     }
 
     #! returns a datasource opened by code that the sandbox governs
-    Datasource open(SandboxManager sm) {
+    /** The driver makes the reconnect itself only without autocommit: in autocommit mode, Qore can close a connection
+        that an operation finds lost, and the next use opens it again through Datasource::open()
+    */
+    Datasource open(SandboxManager sm, bool autocommit = False) {
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
-        p.parse("Datasource sub open(string c) { Datasource ds(c); ds.setAutoCommit(True); ds.open(); return ds; }",
-            "sandboxed");
-        return p.callFunction("open", connstr);
+        p.parse("Datasource sub open(string c, bool ac) { Datasource ds(c); ds.setAutoCommit(ac); ds.open(); "
+            "return ds; }", "sandboxed");
+        return p.callFunction("open", connstr, autocommit);
     }
 
     #! returns the server's id of the connection of the datasource
@@ -143,6 +147,10 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     #! on it fails with the lost connection, so that the operation after it reconnects; returns the killed id
     int drop(Datasource ds) {
         int id = MysqlReconnectSandboxTest::connId(ds);
+        if (!ds.getAutoCommit()) {
+            # a connection that is lost in a transaction is not simply made again
+            ds.commit();
+        }
         ctl.exec("kill %v", id);
         # the server shuts the socket down before KILL returns: this operation reads the closed connection
         string err = MysqlReconnectSandboxTest::error(sub () { MysqlReconnectSandboxTest::connId(ds); });
@@ -207,9 +215,6 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         on_exit ds.close();
         drop(ds);
         MysqlReconnectSandboxTest::denyAll(sm);
-        # in autocommit mode, every action of the statement commits, which fails on the lost connection before the
-        # statement is prepared
-        ds.setAutoCommit(False);
         SQLStatement stmt(ds);
         on_exit stmt.close();
         stmt.prepare(ConnIdSql);
@@ -245,9 +250,35 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         assertNeq(id, new_id, "a new connection");
     }
 
+    #! in autocommit mode the connection is made again by the driver or by Datasource::open(), depending on the Qore
+    #! version: the policy in force then decides in both cases
+    testAutocommit() {
+        {
+            SandboxManager sm = MysqlReconnectSandboxTest::restricting();
+            Datasource ds = open(sm, True);
+            on_exit ds.close();
+            int id = drop(ds);
+            auto new_id = MysqlReconnectSandboxTest::reconnect(ds);
+            assertEq(Type::Int, new_id.type(), sprintf("connected again: %y", new_id));
+            assertNeq(id, new_id, "a new connection");
+        }
+
+        # restricted at open, and only after it
+        foreach SandboxManager sm in (MysqlReconnectSandboxTest::restricting(), MysqlReconnectSandboxTest::allowing()) {
+            Datasource ds = open(sm, True);
+            on_exit ds.close();
+            drop(ds);
+            MysqlReconnectSandboxTest::denyAll(sm);
+            foreach int i in (xrange(2)) {
+                auto rv = MysqlReconnectSandboxTest::reconnect(ds);
+                assertTrue(rv == "NETWORK-ACCESS-DENIED" || rv == "FILESYSTEM-ACCESS-DENIED",
+                    sprintf("the connection is refused: %y", rv));
+            }
+        }
+    }
+
     testUnrestricted() {
         Datasource ds(connstr);
-        ds.setAutoCommit(True);
         ds.open();
         on_exit ds.close();
         int id = drop(ds);
