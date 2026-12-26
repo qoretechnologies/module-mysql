@@ -35,7 +35,9 @@
 #include <mysql.h>
 #include <errmsg.h>
 
+#include <memory>
 #include <string>
+#include <vector>
 #include <limits>
 
 #if defined(QDBI_METHOD_BULK_LOAD_BEGIN) && defined(HAVE_MYSQL_SET_LOCAL_INFILE_HANDLER) \
@@ -55,6 +57,88 @@ typedef bool my_bool;
 
 #define MYSQL_OPT_COLLATION "collation"
 #define QORE_MYSQL_OPT_CONNECT_TIMEOUT "connect-timeout"
+#define QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
+
+//! Reads a value of the no-process-defaults option
+/** An option in a datasource string is text, which the conversions of Qore do not read as a boolean, so the text is read
+    here; a value with no clear meaning is an error, as it would otherwise decide which login is used.
+
+    @param v the value: a boolean, 0 or 1, or one of these texts in any case: true, false, yes, no, on, off, 1, 0
+    @param on set to the value of the option
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
+*/
+static inline int qore_mysql_parse_no_process_defaults(const QoreValue& v, bool& on, ExceptionSink* xsink) {
+    switch (v.getType()) {
+        case NT_NOTHING:
+            on = false;
+            return 0;
+        case NT_BOOLEAN:
+            on = v.getAsBool();
+            return 0;
+        case NT_INT: {
+            int64 i = v.getAsBigInt();
+            if (i == 0 || i == 1) {
+                on = i;
+                return 0;
+            }
+            break;
+        }
+        case NT_STRING: {
+            QoreString str(*v.get<const QoreStringNode>());
+            str.trim();
+            static const char* const on_text[] = {"true", "yes", "on", "1"};
+            static const char* const off_text[] = {"false", "no", "off", "0"};
+            for (const char* t : on_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = true;
+                    return 0;
+                }
+            }
+            for (const char* t : off_text) {
+                if (!strcasecmp(str.c_str(), t)) {
+                    on = false;
+                    return 0;
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    // the value is not shown, as it can be a part of a datasource string that was split in another way than intended
+    xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the value of the '" QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "' option "
+        "must be a boolean or one of the texts true, false, yes, no, on, off, 1 and 0");
+    return -1;
+}
+
+//! Determines if the options of a datasource ask for a login without any value of the process
+/** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
+    than once in different spellings, one true value is enough.
+
+    @param opts the options of the datasource; can be nullptr
+    @param on set to true if the login must not use any value of the process
+    @param xsink exception sink
+
+    @return 0 for OK, -1 if an exception was raised
+*/
+static inline int qore_mysql_wants_no_process_defaults(const QoreHashNode* opts, bool& on, ExceptionSink* xsink) {
+    on = false;
+    if (opts) {
+        ConstHashIterator hi(opts);
+        while (hi.next()) {
+            if (!strcasecmp(hi.getKey(), QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+                bool value;
+                if (qore_mysql_parse_no_process_defaults(hi.get(), value, xsink)) {
+                    return -1;
+                }
+                on = on || value;
+            }
+        }
+    }
+    return 0;
+}
 
 class QoreMysqlConnection;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -63,7 +147,20 @@ class QoreMysqlBulkLoadState;
 
 class MyResult {
 private:
-   MYSQL_FIELD *field;
+   //! what the driver uses of the description of a result column
+   /** The array that mysql_fetch_fields() returns for a prepared statement belongs to the statement, not to the
+       MYSQL_RES: the client library replaces or changes it when the statement is prepared or executed again, and frees
+       it when the statement is closed.  The driver therefore works with a copy of its own.
+   */
+   struct Column {
+      std::string name;
+      unsigned long length;
+      enum_field_types type;
+      unsigned int flags;
+      unsigned int decimals;
+      unsigned int charsetnr;
+   };
+   std::vector<Column> field;
    int num_fields;
    MYSQL_BIND *bindbuf;
    struct bindInfo {
@@ -79,7 +176,7 @@ private:
 
 public:
    DLLLOCAL MyResult(QoreMysqlConnection* c, const QoreEncoding* n_enc)
-      : field(0), num_fields(0), bindbuf(0), bi(0), conn(c), enc(n_enc) {
+      : num_fields(0), bindbuf(0), bi(0), conn(c), enc(n_enc) {
    }
 
    DLLLOCAL ~MyResult() {
@@ -115,16 +212,33 @@ public:
          delete [] bi;
          bi = 0;
       }
+      // after the buffers, which are freed by column
+      field.clear();
+      num_fields = 0;
    }
 
-   DLLLOCAL void set(MYSQL_STMT* stmt) {
+   //! copies the description of the statement's result columns; a statement without a result has none
+   /** @return 0 = OK, -1 = the statement has result columns, but the client library did not describe them; the statement
+       has the error, if the library reported one
+   */
+   DLLLOCAL int set(MYSQL_STMT* stmt) {
       reset();
-      MYSQL_RES* res = mysql_stmt_result_metadata(stmt);
-      if (res) {
-         field = mysql_fetch_fields(res);
-         num_fields = mysql_num_fields(res);
-         mysql_free_result(res);
+      std::unique_ptr<MYSQL_RES, void (*)(MYSQL_RES*)> res(mysql_stmt_result_metadata(stmt), mysql_free_result);
+      if (!res) {
+         return mysql_stmt_field_count(stmt) ? -1 : 0;
       }
+      const MYSQL_FIELD* fields = mysql_fetch_fields(res.get());
+      const unsigned int count = mysql_num_fields(res.get());
+      if (!fields && count) {
+         return -1;
+      }
+      field.reserve(count);
+      for (unsigned int i = 0; i < count; ++i) {
+         const MYSQL_FIELD& f = fields[i];
+         field.push_back({f.name ? f.name : "", f.length, f.type, f.flags, f.decimals, f.charsetnr});
+      }
+      num_fields = static_cast<int>(count);
+      return 0;
    }
 
    DLLLOCAL operator bool() const {
@@ -170,8 +284,8 @@ public:
       return static_cast<const char*>(bindbuf[i].buffer);
    }
 
-   DLLLOCAL char *getFieldName(int i) {
-      return field[i].name;
+   DLLLOCAL const char* getFieldName(int i) const {
+      return field[i].name.c_str();
    }
 
    DLLLOCAL unsigned long getFieldMaxLength(int i) {
@@ -272,6 +386,10 @@ public:
 };
 
 DLLLOCAL MYSQL* qore_mysql_init(Datasource *ds, ExceptionSink* xsink);
+#ifdef QORE_MYSQL_HAVE_BULK_LOAD
+//! Refuses every local file that the server asks for on a handle that no connection uses yet
+DLLLOCAL void qore_mysql_deny_local_files(MYSQL* db);
+#endif
 //! Validates a connection timeout in seconds; zero selects the native client default.
 DLLLOCAL int qore_mysql_connect_timeout(QoreValue value, unsigned int& timeout, ExceptionSink* xsink);
 DLLLOCAL int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collation_str, ExceptionSink* xsink);
@@ -302,6 +420,27 @@ static inline QoreHashNode* qore_mysql_make_error_arg(unsigned int errnum, const
     arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
     arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
     return arg.release();
+}
+
+//! returns true if the error of a request on an open connection says that the reply of the server was lost
+/** The client library closes the connection with each of these errors.  With MariaDB Connector/C, a TLS connection that
+    ends can be reported as CR_SSL_CONNECTION_ERROR instead of CR_SERVER_LOST, depending on the TLS library; on an open
+    connection this code has no other meaning.
+*/
+static inline bool qore_mysql_reply_lost(unsigned int code) {
+    switch (code) {
+        case CR_SERVER_LOST:
+        case CR_SSL_CONNECTION_ERROR:
+#ifdef CR_SERVER_LOST_EXTENDED
+        case CR_SERVER_LOST_EXTENDED:
+#endif
+#ifdef CR_ERR_NET_READ
+        case CR_ERR_NET_READ:
+#endif
+            return true;
+        default:
+            return false;
+    }
 }
 
 //! Snapshot the native diagnostic before formatting the exception description or its structured argument.
@@ -412,6 +551,8 @@ public:
     int numeric_support;
     std::string collation;
     unsigned int connect_timeout = 0;
+    //! the login uses no value of the process; applies when opening or reconnecting
+    bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
     QoreMysqlBulkLoadState* bulk_load;
 #endif
@@ -439,10 +580,17 @@ public:
         mysql_close(db);
     }
 
-    DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, const QoreString& str, ExceptionSink* xsink) {
+    //! makes the lost connection again and replaces the statement handle with one of the new connection
+    /** @return 0 for OK, -1 if an exception was raised; a transaction in progress is lost, which is an error also when
+        there is a new connection
+    */
+    DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, ExceptionSink* xsink) {
         // throw an exception if a transaction is in progress
-        if (wasInTransaction(ds))
-            xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR", "connection to MySQL database server lost while in a transaction; transaction has been lost");
+        if (wasInTransaction(ds)) {
+            // the argument has the error of the statement that found the connection lost
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", MysqlDiagnostic(*ds, stmt).arg(xsink),
+                "connection to MySQL database server lost while in a transaction; transaction has been lost");
+        }
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
         // the reconnect is decided with the sandbox policies in force now, as an open of the connection would be
@@ -479,14 +627,7 @@ public:
         // reinitialize statement
         mysql_stmt_close(stmt);
         stmt = stmt_init(xsink);
-        if (!stmt)
-            return -1;
-
-        // prepare the statement for execution (again)
-        if (mysql_stmt_prepare(stmt, str.getBuffer(), str.strlen()))
-            return -1;
-
-        return 0;
+        return stmt ? 0 : -1;
     }
 
     DLLLOCAL int commit() {
@@ -515,6 +656,9 @@ public:
     DLLLOCAL int setOption(const char* opt, const QoreValue val, ExceptionSink* xsink) {
         if (!strcasecmp(opt, QORE_MYSQL_OPT_CONNECT_TIMEOUT)) {
             return qore_mysql_connect_timeout(val, connect_timeout, xsink);
+        }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            return qore_mysql_parse_no_process_defaults(val, no_process_defaults, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
@@ -559,6 +703,9 @@ public:
     DLLLOCAL QoreValue getOption(const char* opt) {
         if (!strcasecmp(opt, QORE_MYSQL_OPT_CONNECT_TIMEOUT)) {
             return static_cast<int64>(connect_timeout);
+        }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
+            return no_process_defaults;
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT))
             return numeric_support == OPT_NUM_OPTIMAL;
@@ -653,6 +800,12 @@ protected:
     }
 
     DLLLOCAL int execIntern(ExceptionSink* xsink);
+
+    //! reads the description of the statement's result columns; returns -1 = error, 0 = OK
+    /** After an error, the result of a statement that was executed stays unread on the connection, which runs no other
+        command until the statement is closed
+    */
+    DLLLOCAL int setResult(ExceptionSink* xsink);
 
     DLLLOCAL int getDataRows(QoreListNode& l, ExceptionSink* xsink, int max = -1);
     DLLLOCAL int getDataColumns(QoreHashNode& h, ExceptionSink* xsink, int max = -1, bool cols = false);

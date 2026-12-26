@@ -282,7 +282,8 @@ printf("%s\n%d\n", config.host, config.port ?? 3306);
             return
         error, code, state, diagnostic, marker = status.split()
         if api == "prepare":
-            self.assertEqual("DBI:MYSQL:STATEMENT-ERROR", error)
+            # the driver connects again when a prepare fails, and reports the transaction that is lost with it
+            self.assertEqual("DBI:MYSQL:CONNECTION-ERROR", error)
         elif api in ("dbi", "auto"):
             self.assertEqual("DBI:MYSQL:" + command + "-ERROR", error)
         else:
@@ -291,7 +292,11 @@ printf("%s\n%d\n", config.host, config.port ?? 3306);
         if cut == "refused":
             self.assertEqual("1399" if tls else "1213", code)
         else:
-            self.assertIn(int(code), (2006, 2013, 2055, 5013, 5014))
+            codes = (2006, 2013, 2055, 5013, 5014)
+            if tls:
+                # MariaDB Connector/C can report the end of a TLS connection as an error of the TLS library
+                codes += (2026,)
+            self.assertIn(int(code), codes)
         if unknown is None:
             unknown = api not in ("insert", "prepare") and command != "ROLLBACK" and cut != "refused"
         self.assertEqual("1" if unknown else "0", marker)

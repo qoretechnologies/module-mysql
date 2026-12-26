@@ -3,6 +3,7 @@ AUTOMAKE_OPTIONS = foreign
 SUBDIRS = src
 
 noinst_HEADERS = src/MysqlRedact.h \
+	src/MysqlProcessDefaults.h \
 	src/qore-mysql.h \
 	src/qore-mysql-module.h
 

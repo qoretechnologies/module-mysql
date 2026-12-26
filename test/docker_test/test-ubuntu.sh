@@ -78,6 +78,7 @@ if [ ${db_ready} -eq 0 ]; then
 fi
 
 gosu qore:qore python3 test/test_commit_outcome.py -v
+gosu qore:qore python3 test/test_loaded_plugin.py -v
 for test in test/*.qtest; do
     gosu qore:qore qore -b --enable-debug "$test" -vv
 done

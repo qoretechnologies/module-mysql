@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.5...3.29)
 
-project(qore-mysql-module VERSION 2.3)
+project(qore-mysql-module VERSION 2.4)
 
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 
@@ -49,6 +49,12 @@ int main(void) {
     enum mysql_option option = MYSQL_OPT_LOCAL_INFILE;
     return static_cast<int>(option);
 }" HAVE_MYSQL_OPT_LOCAL_INFILE)
+check_cxx_source_compiles("
+#include <mysql.h>
+int main(void) {
+    enum mysql_option option = MARIADB_OPT_RESTRICTED_AUTH;
+    return static_cast<int>(option);
+}" HAVE_MARIADB_OPT_RESTRICTED_AUTH)
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_LIBRARIES)
 

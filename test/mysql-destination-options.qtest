@@ -13,7 +13,8 @@
 
 #! The mysql driver declares that none of its options chooses the connection target (qore#8346)
 /** The driver declares DBI_CAP_DESTINATION_OPTIONS and registers every option with option flags, none with
-    QDBI_OPT_DESTINATION or QDBI_OPT_SENSITIVE: the setter of an option is not code that chose the connection, so a
+    QDBI_OPT_SENSITIVE and only no-process-defaults with QDBI_OPT_DESTINATION (see mysql-process-defaults.qtest): the
+    setter of another option is not code that chose the connection, so a
     sandboxed setter of an option of a datasource that trusted code configured does not make its open checked
     against the setter's sandbox.  A driver that declares nothing counts the setter of every option (fail-closed).
 

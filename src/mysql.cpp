@@ -40,6 +40,7 @@
 #include <utility>
 #endif
 #include "qore-mysql-module.h"
+#include "MysqlProcessDefaults.h"
 
 #include <errmsg.h>
 
@@ -93,8 +94,8 @@ extern "C" DLLEXPORT void mysql_qore_module_desc(QoreModuleInfo& mod_info) {
 // driver capabilities
 static int mysql_caps = DBI_CAP_NONE
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-   // the driver declares the options that choose the connection target: none of its options does, so the setters of
-   // its options are not counted as code that chose the connection in the sandbox checks of the Qore library
+   // the driver declares the options that choose the connection: only no-process-defaults does, so the setters of its
+   // other options are not counted as code that chose the connection in the sandbox checks of the Qore library
    // (qore#8346)
    | DBI_CAP_DESTINATION_OPTIONS
 #endif
@@ -326,6 +327,29 @@ static bool mysql_finish_connect_operation(MYSQL* db, int status, Resume resume,
 
 static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* host, unsigned int port,
         const char* unix_socket, ExceptionSink* xsink) {
+    bool host_values;
+    if (qore_mysql_check_chooser(ds, host_values, xsink)
+        || (!host_values && qore_mysql_restrict_login(db, ds, xsink))) {
+        return nullptr;
+    }
+    // without a password, the client library uses the one in the environment of the process
+    const char* password = ds->getPassword();
+    if (!host_values) {
+        if (!password) {
+            password = "";
+        }
+        if (unix_socket) {
+            // the destination of such a connection is no socket (see mysql_uses_socket()), unless the policies of the
+            // code that chose the connection have changed since the destination was read
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "a connection that cannot use the defaults of the process "
+                "cannot be made to a local socket");
+            return nullptr;
+        }
+        host = qore_mysql_get_tcp_host(host);
+        if (!port) {
+            port = MYSQL_PORT;
+        }
+    }
 #if defined(HAVE_MYSQL_REAL_CONNECT_START) && defined(_QORE_HAS_CANCELLABLE_POLL)
     if (mysql_options(db, MYSQL_OPT_NONBLOCK, nullptr)) {
         xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not enable nonblocking connection: %s",
@@ -333,7 +357,7 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
         return nullptr;
     }
     MYSQL* result = nullptr;
-    int status = mysql_real_connect_start(&result, db, host, ds->getUsername(), ds->getPassword(),
+    int status = mysql_real_connect_start(&result, db, host, ds->getUsername(), password,
         ds->getDBName(), port, unix_socket, CLIENT_FOUND_ROWS);
     if (!mysql_finish_connect_operation(db, status, [&](int ready) {
             return mysql_real_connect_cont(&result, db, ready);
@@ -342,7 +366,7 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
     }
     return result;
 #else
-    MYSQL* result = mysql_real_connect(db, host, ds->getUsername(), ds->getPassword(),
+    MYSQL* result = mysql_real_connect(db, host, ds->getUsername(), password,
         ds->getDBName(), port, unix_socket, CLIENT_FOUND_ROWS);
     return qore_check_cancel(xsink, "connecting to the MySQL server") ? nullptr : result;
 #endif
@@ -383,6 +407,8 @@ static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
         mysql_close(db);
         return nullptr;
     }
+    // the statements that prepare the connection run before it has its own handler
+    qore_mysql_deny_local_files(db);
 #endif
     return db;
 }
@@ -412,10 +438,19 @@ static bool mysql_host_is_socket(const char* host) {
     return !host || !*host || !strcmp(host, "localhost");
 }
 
+//! Determines if a connection of the datasource is made to the UNIX socket
+/** @return 0 for OK, -1 if an exception was raised
+*/
+static int mysql_uses_socket(const Datasource* ds, bool& socket, ExceptionSink* xsink) {
+    socket = mysql_host_is_socket(ds->getHostName());
+    // a connection without values of the process is made by TCP only, see qore_mysql_restrict_login()
+    return socket ? qore_mysql_check_chooser(ds, socket, xsink) : 0;
+}
+
 //! Returns the destination that the client library connects to for a datasource, for the sandbox (qore#5747)
 /** A connection without a host or with the host \c localhost connects to the UNIX socket (\c MYSQL_UNIX_PORT or the
-    library's default), any other host by TCP to the port of the datasource or the default port; the driver reads no
-    option file, which could name another destination.
+    library's default) unless it cannot use values of the process, any other host by TCP to the port of the datasource
+    or the default port; the driver reads no option file, which could name another destination.
 */
 static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xsink) {
 #ifdef _WIN32
@@ -426,7 +461,11 @@ static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xs
 #endif
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
     const char* host = ds->getHostName();
-    if (mysql_host_is_socket(host)) {
+    bool is_socket;
+    if (mysql_uses_socket(ds, is_socket, xsink)) {
+        return nullptr;
+    }
+    if (is_socket) {
         // an abstract socket is not a file that the filesystem policy can decide
         if (mysql_default_unix_socket[0] == '@') {
             xsink->raiseException("NETWORK-ACCESS-DENIED", "the MySQL connection uses an abstract UNIX socket "
@@ -434,13 +473,13 @@ static QoreListNode* mysql_get_connect_targets(Datasource* ds, ExceptionSink* xs
             return nullptr;
         }
         h->setKeyValue("socket", new QoreStringNode(mysql_default_unix_socket), xsink);
-    } else if (strstr(host, "://")) {
+    } else if (host && strstr(host, "://")) {
         // a connection handler plugin (MariaDB Connector/C), which chooses its own destinations
         xsink->raiseException("NETWORK-ACCESS-DENIED", "the MySQL connection uses a connection handler whose "
             "destinations cannot be checked against the sandbox");
         return nullptr;
     } else {
-        h->setKeyValue("host", new QoreStringNode(host), xsink);
+        h->setKeyValue("host", new QoreStringNode(qore_mysql_get_tcp_host(host)), xsink);
         h->setKeyValue("port", ds->getPort() ? ds->getPort() : MYSQL_PORT, xsink);
     }
     ReferenceHolder<QoreListNode> rv(new QoreListNode(autoTypeInfo), xsink);
@@ -471,9 +510,14 @@ static bool mysql_unreachable(MYSQL* db) {
 */
 static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode* checked, ExceptionSink* xsink) {
     const QoreHashNode* t = checked->size() == 1 ? checked->retrieveEntry(0).get<const QoreHashNode>() : nullptr;
-    const char* host = ds->getHostName();
     QoreValue socket = t ? t->getKeyValue("socket") : QoreValue();
-    if (!t || mysql_host_is_socket(host) != (socket.getType() == NT_STRING)) {
+    bool is_socket;
+    if (mysql_uses_socket(ds, is_socket, xsink)) {
+        mysql_close(db);
+        db = nullptr;
+        return -1;
+    }
+    if (!t || is_socket != (socket.getType() == NT_STRING)) {
         xsink->raiseException("NETWORK-ACCESS-DENIED", "the destination of the MySQL connection changed after it was "
             "checked against the sandbox");
         mysql_close(db);
@@ -1327,14 +1371,7 @@ static bool mysql_may_commit(const char* sql, unsigned status) {
 static void mysql_raise_execution_error(const MysqlDiagnostic& diag, ExceptionSink* xsink, const char* id,
         const char* sql, unsigned status) {
     ReferenceHolder<QoreHashNode> arg(diag.arg(xsink), xsink);
-    bool lost_reply = diag.code == CR_SERVER_LOST;
-#ifdef CR_SERVER_LOST_EXTENDED
-    lost_reply |= diag.code == CR_SERVER_LOST_EXTENDED;
-#endif
-#ifdef CR_ERR_NET_READ
-    lost_reply |= diag.code == CR_ERR_NET_READ;
-#endif
-    if (lost_reply && mysql_may_commit(sql, status)) {
+    if (qore_mysql_reply_lost(diag.code) && mysql_may_commit(sql, status)) {
         arg->setKeyValue("commit_outcome_unknown", true, xsink);
     }
     xsink->raiseExceptionArg(id, arg.release(), "%s", diag.text.c_str());
@@ -1393,7 +1430,7 @@ QoreHashNode* MyResult::getSingleRow(ExceptionSink* xsink) {
 
    QoreString tstr;
    for (int i = 0; i < num_fields; i++)
-      assign_column_value(tstr, enc, field[i].name, *h, getBoundColumnValue(i));
+      assign_column_value(tstr, enc, field[i].name.c_str(), *h, getBoundColumnValue(i));
 
    return h;
 }
@@ -1402,7 +1439,7 @@ QoreHashNode* MyResult::getSingleRow(ExceptionSink* xsink) {
 void MyResult::setupColumns(QoreHashNode& h) {
    QoreString tstr;
    for (int i = 0; i < num_fields; i++)
-      assign_column_value(tstr, enc, field[i].name, h, new QoreListNode);
+      assign_column_value(tstr, enc, field[i].name.c_str(), h, new QoreListNode);
 }
 
 int MyResult::bind(MYSQL_STMT *stmt) {
@@ -1689,22 +1726,30 @@ int QoreMysqlBindGroup::prepare(bool unsupported_ok, ExceptionSink* xsink) {
       return -1;
    }
    stmt = mydata->stmt_init(xsink);
-   if (!stmt)
+   if (!stmt) {
       return -1;
+   }
 
-   if (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
+   bool reconnected = false;
+   while (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
       // read the error from the statement; a client-side statement error is not reported on the
       // connection at all
-      int en = mysql_stmt_errno(stmt);
-      if (en != CR_SERVER_GONE_ERROR) {
-         if (en == ER_UNSUPPORTED_PS && unsupported_ok)
-            return 1;
-         MysqlDiagnostic(*ds, stmt).raiseNumbered(xsink, "DBI:MYSQL:STATEMENT-ERROR");
-         return -1;
+      unsigned int en = mysql_stmt_errno(stmt);
+      // the request could not be sent, or its reply was lost, which is the only error of a lost connection that
+      // libmysqlclient reports; nothing has been executed in either case
+      if (!reconnected && (en == CR_SERVER_GONE_ERROR || qore_mysql_reply_lost(en))) {
+         if (qore_check_cancel(xsink) || mydata->reconnect(ds, stmt, xsink)) {
+            return -1;
+         }
+         // prepare the statement again on the new connection
+         reconnected = true;
+         continue;
       }
-
-      if (mydata->reconnect(ds, stmt, *str, xsink))
-         return -1;
+      if (en == ER_UNSUPPORTED_PS && unsupported_ok) {
+         return 1;
+      }
+      MysqlDiagnostic(*ds, stmt).raiseNumbered(xsink, "DBI:MYSQL:STATEMENT-ERROR");
+      return -1;
    }
 
    return 0;
@@ -1909,6 +1954,17 @@ int QoreMysqlBindGroup::parse(const QoreListNode* args, ExceptionSink* xsink) {
     return 0;
 }
 
+//! raises the exception for a statement whose result columns MyResult::set() could not read
+static void qore_mysql_raise_column_error(const Datasource& ds, MYSQL_STMT* stmt, ExceptionSink* xsink) {
+    if (mysql_stmt_errno(stmt)) {
+        MysqlDiagnostic(ds, stmt).raise(xsink, "DBI:MYSQL:ERROR", "error reading the result columns: ");
+        return;
+    }
+    // the client library gave no description and reported no error
+    xsink->raiseException("DBI:MYSQL:ERROR", "the client library did not describe the %u columns of the result",
+        mysql_stmt_field_count(stmt));
+}
+
 QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
     ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
 
@@ -1936,7 +1992,10 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
         QoreValue v;
 
         MyResult tmpres(mydata, ds->getQoreEncoding());
-        tmpres.set(tmp_stmt);
+        if (tmpres.set(tmp_stmt)) {
+            qore_mysql_raise_column_error(*ds, tmp_stmt, xsink);
+            return nullptr;
+        }
         // don't even execute the statement if there is no result data
         if (tmpres) {
             // execute the temporary statement
@@ -1992,6 +2051,14 @@ QoreHashNode* QoreMysqlBindGroup::getOutputHash(ExceptionSink* xsink) {
     return h.release();
 }
 
+int QoreMysqlBindGroup::setResult(ExceptionSink* xsink) {
+    if (myres.set(stmt)) {
+        qore_mysql_raise_column_error(*ds, stmt, xsink);
+        return -1;
+    }
+    return 0;
+}
+
 int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
     assert(stmt);
     myres.reset();
@@ -2007,9 +2074,7 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
         return -1;
     }
 
-    myres.set(stmt);
-
-    return 0;
+    return setResult(xsink);
 }
 
 int QoreMysqlBindGroup::getDataRows(QoreListNode& l, ExceptionSink* xsink, int max) {
@@ -2509,8 +2574,7 @@ int QoreMysqlPreparedStatement::exec(ExceptionSink* xsink) {
 int QoreMysqlPreparedStatement::execDescribe(ExceptionSink* xsink) {
    assert(stmt);
    have_row = false;
-   myres.set(stmt);
-   return 0;
+   return setResult(xsink);
 }
 
 QoreHashNode* QoreMysqlPreparedStatement::fetchRow(ExceptionSink* xsink) {
@@ -2546,11 +2610,7 @@ QoreColumnarResult* QoreMysqlPreparedStatement::fetchColumnar(int rows, Exceptio
 #endif
 
 QoreHashNode* QoreMysqlBindGroup::describe(ExceptionSink *xsink) {
-   if (!myres) {
-      xsink->raiseException("DBI:MYSQL-DESCRIBE-ERROR", "call SQLStatement::next() before calling SQLStatement::describe()");
-      return 0;
-   }
-
+   // a statement without result columns is described with an empty hash, as with the other drivers (qore#10030)
    // set up hash for row
    ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
    QoreString namestr("name");
@@ -3325,15 +3385,19 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     methods.add(QDBI_METHOD_OPT_SET, mysql_opt_set);
     methods.add(QDBI_METHOD_OPT_GET, mysql_opt_get);
 
-    // the options choose nothing (no connection target, no credential): with a Qore library that has destination
-    // options, they are registered with option flags (without QDBI_OPT_DESTINATION and QDBI_OPT_SENSITIVE), as the
-    // driver declares DBI_CAP_DESTINATION_OPTIONS (qore#8346)
-    auto register_plain_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type = nullptr) {
+    // with a Qore library that has destination options, all options are registered with option flags, as the driver
+    // declares DBI_CAP_DESTINATION_OPTIONS (qore#8346); none of them is a credential (QDBI_OPT_SENSITIVE), and all
+    // except no-process-defaults choose nothing
+    auto register_option = [&methods](const char* name, const char* desc, const QoreTypeInfo* type, bool destination) {
 #ifdef QORE_HAVE_DBI_DESTINATION_OPTIONS
-        methods.registerOption(name, desc, type, 0);
+        methods.registerOption(name, desc, type, destination ? QDBI_OPT_DESTINATION : 0);
 #else
         methods.registerOption(name, desc, type);
 #endif
+    };
+    auto register_plain_option = [&register_option](const char* name, const char* desc,
+            const QoreTypeInfo* type = nullptr) {
+        register_option(name, desc, type, false);
     };
     register_plain_option(DBI_OPT_NUMBER_OPT, "when set, numeric/decimal values are returned as integers if possible, otherwise as arbitrary-precision number values; the argument is ignored; setting this option turns it on and turns off 'string-numbers' and 'numeric-numbers'");
     register_plain_option(DBI_OPT_NUMBER_STRING, "when set, numeric/decimal values are returned as strings for backwards-compatibility; the argument is ignored; setting this option turns it on and turns off 'optimal-numbers' and 'numeric-numbers'");
@@ -3342,6 +3406,10 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     register_plain_option(MYSQL_OPT_COLLATION, "set the client-side collation value for the connection", stringTypeInfo);
     register_plain_option(QORE_MYSQL_OPT_CONNECT_TIMEOUT, "connection timeout in seconds; 0 uses the native "
         "client default; applies when opening or reconnecting", bigIntTypeInfo);
+    // a login of the process is a part of what the code that configured the connection chooses
+    register_option(QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the login uses only the user name and password given "
+        "in the datasource and none of the process, as the login of a connection that code in a sandbox has configured "
+        "does in every case; applies when opening or reconnecting", boolTypeInfo, true);
 
     // register database functions with DBI subsystem
 #ifdef QDBI_METHOD_GET_CONNECT_TARGETS

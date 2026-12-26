@@ -1,7 +1,7 @@
 # Process this file with autoconf to produce a configure script.
 
 # AC_PREREQ(2.59)
-AC_INIT([qore-mysql-module], [2.3],
+AC_INIT([qore-mysql-module], [2.4],
         [David Nichols <david@qore.org>],
         [qore-mysql-module])
 AM_INIT_AUTOMAKE([no-dist-gzip dist-bzip2 tar-ustar])
@@ -633,6 +633,10 @@ MYSQL mysql; mysql_init(&mysql);
         fi
         if test -n "`grep MYSQL_OPT_LOCAL_INFILE ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_OPT_LOCAL_INFILE, 1, [Define if MYSQL_OPT_LOCAL_INFILE is available])
+        fi
+        # check for the option that limits the login methods
+        if test -n "`grep MARIADB_OPT_RESTRICTED_AUTH ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MARIADB_OPT_RESTRICTED_AUTH, 1, [Define if MARIADB_OPT_RESTRICTED_AUTH is available])
         fi
         with_mysql=yes
      fi

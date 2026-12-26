@@ -49,7 +49,8 @@ ds.commit();
     commit; the loaded rows participate in the caller's transaction and can still be rolled back with
     \c Datasource::rollback(). Aborting the operation rolls back only to the internal savepoint, so
     transaction work performed before the bulk load is preserved. Connection close and explicit
-    transaction rollback abort an active native load, and commit is rejected while one is active.
+    transaction rollback abort an active native load, and commit is rejected while one is active. A
+    %Qore version that rolls the transaction back after a refused commit also ends the load with it.
 
     The driver owns mutation-observer stream events on the native path. Consumed bytes are the exact
     callback payload, including field separators, line terminators, and extra escape bytes. The

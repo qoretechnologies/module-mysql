@@ -703,6 +703,12 @@ static int qoreMysqlLocalError(void* pointer, char* error, unsigned int error_si
 }
 }
 
+void qore_mysql_deny_local_files(MYSQL* db) {
+    // without a connection, the callbacks refuse every file
+    mysql_set_local_infile_handler(db, qoreMysqlLocalInit, qoreMysqlLocalRead, qoreMysqlLocalEnd,
+        qoreMysqlLocalError, nullptr);
+}
+
 void QoreMysqlConnection::installLocalInfileHandler() {
     mysql_set_local_infile_handler(db, qoreMysqlLocalInit, qoreMysqlLocalRead, qoreMysqlLocalEnd,
         qoreMysqlLocalError, this);

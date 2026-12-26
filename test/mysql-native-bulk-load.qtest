@@ -67,6 +67,7 @@ public class MysqlNativeBulkLoadTest inherits QUnit::Test {
         addTestCase("native capability and scalar types", \capabilityAndTypesTest());
         addTestCase("BulkSqlUtil LOAD DATA LOCAL INFILE", \nativeBulkSqlUtilTest());
         addTestCase("native abort preserves prior transaction work", \savepointAbortTest());
+        addTestCase("commit is refused while a native load is active", \activeCommitTest());
         addTestCase("native finish participates in transaction", \transactionParticipationTest());
         addTestCase("native warnings roll back and recover", \warningRollbackTest());
         addTestCase("native observer refusal", \observerRefusalTest());
@@ -215,12 +216,41 @@ public class MysqlNativeBulkLoadTest inherits QUnit::Test {
 
         assertTrue(ds.bulkLoadBegin(TableName, ("id", "text_col"), NOTHING));
         ds.bulkLoadRows({"id": (11, 12), "text_col": ("native", "native")});
-        assertThrows("DBI:MYSQL:BULK-LOAD-ERROR", sub () { ds.commit(); });
         ds.bulkLoadEnd(False);
 
         assertEq(1, ds.selectRow(sprintf("select count(*) c from %s where id = 10", TableName)).c);
         assertEq(0, ds.selectRow(sprintf("select count(*) c from %s where id in (11, 12)", TableName)).c);
         ds.rollback();
+    }
+
+    activeCommitTest() {
+        Datasource ds = setupTable();
+        on_exit dropTable(ds);
+        ds.execRaw(sprintf("insert into %s (id, text_col) values (15, 'before')", TableName));
+
+        assertTrue(ds.bulkLoadBegin(TableName, ("id", "text_col"), NOTHING));
+        ds.bulkLoadRows({"id": (16, 17), "text_col": ("native", "native")});
+        assertThrows("DBI:MYSQL:BULK-LOAD-ERROR", "cannot commit while a native MySQL bulk load is active",
+            sub () { ds.commit(); });
+
+        # nothing has been committed in any case; a Qore version that rolls the transaction back after a refused commit
+        # (qore#9799) has ended the load with it
+        try {
+            ds.bulkLoadEnd(False);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("DBI:MYSQL:BULK-LOAD-ERROR", ex.err);
+            assertEq("no native MySQL bulk load is active", ex.desc);
+        }
+        ds.rollback();
+        assertEq(0, ds.selectRow(sprintf("select count(*) c from %s", TableName)).c);
+
+        # the connection can be used again
+        assertTrue(ds.bulkLoadBegin(TableName, ("id", "text_col"), NOTHING));
+        ds.bulkLoadRows({"id": (18,), "text_col": ("again",)});
+        ds.bulkLoadEnd(True);
+        ds.commit();
+        assertEq("again", ds.selectRow(sprintf("select text_col from %s", TableName)).text_col);
+        ds.commit();
     }
 
     transactionParticipationTest() {

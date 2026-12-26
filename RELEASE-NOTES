@@ -1,4 +1,10 @@
 -----------
+Version 2.4
+-----------
+
+* SQLStatement::describe() returns an empty hash for a statement without result columns (qore#10030).
+
+-----------
 Version 2.3
 -----------
 

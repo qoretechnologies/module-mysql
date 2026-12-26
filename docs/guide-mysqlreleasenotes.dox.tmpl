@@ -4,6 +4,21 @@
 
     @tableofcontents
 
+    @section mysql2_4 mysql Driver Version 2.4
+    - added the \c no-process-defaults option: the login uses only the user name and password of the datasource, and no
+      value of the process (see @ref mysql_process_defaults)
+    - a connection that sandboxed code configured always uses only the user name and password of its datasource;
+      <b>compatibility</b>: it must have a user name, its host must be a host name or an address, and it is always
+      made by TCP, also to \c localhost (see @ref mysql_process_defaults)
+    - the driver reconnects outside a transaction when the first statement after the loss of the connection is
+      prepared, also with MySQL's client library; an error of that statement on the new connection is raised
+    - the end of a TLS connection that MariaDB Connector/C reports as a TLS error counts as a lost connection: the
+      driver reconnects as described above, and a commit whose reply was lost sets \c commit_outcome_unknown (see
+      @ref mysql_commit_outcome)
+    - \c SQLStatement::describe() returns an empty hash for a statement without result columns, as with the other
+      drivers, instead of raising \c DBI:MYSQL-DESCRIBE-ERROR (see @ref mysqlcapabilitiesguide)
+      (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
+
     @section mysql2_3 mysql Driver Version 2.3
     - a lost reply to a commit sets \c commit_outcome_unknown in the exception argument
       (see @ref mysql_commit_outcome, <a href="https://github.com/qoretechnologies/qore/issues/9796">issue 9796</a>)
