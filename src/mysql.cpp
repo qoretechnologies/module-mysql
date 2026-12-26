@@ -1371,14 +1371,7 @@ static bool mysql_may_commit(const char* sql, unsigned status) {
 static void mysql_raise_execution_error(const MysqlDiagnostic& diag, ExceptionSink* xsink, const char* id,
         const char* sql, unsigned status) {
     ReferenceHolder<QoreHashNode> arg(diag.arg(xsink), xsink);
-    bool lost_reply = diag.code == CR_SERVER_LOST;
-#ifdef CR_SERVER_LOST_EXTENDED
-    lost_reply |= diag.code == CR_SERVER_LOST_EXTENDED;
-#endif
-#ifdef CR_ERR_NET_READ
-    lost_reply |= diag.code == CR_ERR_NET_READ;
-#endif
-    if (lost_reply && mysql_may_commit(sql, status)) {
+    if (qore_mysql_reply_lost(diag.code) && mysql_may_commit(sql, status)) {
         arg->setKeyValue("commit_outcome_unknown", true, xsink);
     }
     xsink->raiseExceptionArg(id, arg.release(), "%s", diag.text.c_str());
@@ -1741,10 +1734,10 @@ int QoreMysqlBindGroup::prepare(bool unsupported_ok, ExceptionSink* xsink) {
    while (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
       // read the error from the statement; a client-side statement error is not reported on the
       // connection at all
-      int en = mysql_stmt_errno(stmt);
+      unsigned int en = mysql_stmt_errno(stmt);
       // the request could not be sent, or its reply was lost, which is the only error of a lost connection that
       // libmysqlclient reports; nothing has been executed in either case
-      if (!reconnected && (en == CR_SERVER_GONE_ERROR || en == CR_SERVER_LOST)) {
+      if (!reconnected && (en == CR_SERVER_GONE_ERROR || qore_mysql_reply_lost(en))) {
          if (qore_check_cancel(xsink) || mydata->reconnect(ds, stmt, xsink)) {
             return -1;
          }

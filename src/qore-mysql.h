@@ -422,6 +422,27 @@ static inline QoreHashNode* qore_mysql_make_error_arg(unsigned int errnum, const
     return arg.release();
 }
 
+//! returns true if the error of a request on an open connection says that the reply of the server was lost
+/** The client library closes the connection with each of these errors.  With MariaDB Connector/C, a TLS connection that
+    ends can be reported as CR_SSL_CONNECTION_ERROR instead of CR_SERVER_LOST, depending on the TLS library; on an open
+    connection this code has no other meaning.
+*/
+static inline bool qore_mysql_reply_lost(unsigned int code) {
+    switch (code) {
+        case CR_SERVER_LOST:
+        case CR_SSL_CONNECTION_ERROR:
+#ifdef CR_SERVER_LOST_EXTENDED
+        case CR_SERVER_LOST_EXTENDED:
+#endif
+#ifdef CR_ERR_NET_READ
+        case CR_ERR_NET_READ:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
 //! Snapshot the native diagnostic before formatting the exception description or its structured argument.
 struct MysqlDiagnostic {
     unsigned int code;

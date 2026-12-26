@@ -28,8 +28,8 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
     public {
         const ConnIdSql = "select connection_id() as id";
 
-        #! CR_SERVER_GONE_ERROR and CR_SERVER_LOST
-        const LostCodes = (2006, 2013);
+        #! CR_SERVER_GONE_ERROR, CR_SERVER_LOST, and CR_SSL_CONNECTION_ERROR for the end of a TLS connection
+        const LostCodes = (2006, 2013, 2026);
     }
 
     private {
