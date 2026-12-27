@@ -1,0 +1,136 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires mysql
+%exec-class MysqlHostTest
+
+#! A host name with a semicolon, an equals sign, or a control character is refused before the client library is called
+/** No database is needed and no server is contacted for a refused host. All positions of the characters are tested by
+    mysql-host.cpp; here the refused hosts start with the character, so that they name nothing.
+*/
+class MysqlHostTest inherits QUnit::Test {
+    public {
+        #! the driver
+        const Driver = "mysql";
+
+        #! the error of a refused host
+        const HostError = "DBI:MYSQL:HOST-ERROR";
+
+        #! refused hosts, with the character in the error
+        const Refused = {
+            "semicolon": {"host": ";db.invalid", "char": "0x3b"},
+            "equals sign": {"host": "=db.invalid", "char": "0x3d"},
+            "line feed": {"host": "\ndb.invalid", "char": "0x0a"},
+            "tab": {"host": "\tdb.invalid", "char": "0x09"},
+            "delete": {"host": chr(127) + "db.invalid", "char": "0x7f"},
+        };
+    }
+
+    constructor() : QUnit::Test("MysqlHostTest", "1.0", \ARGV) {
+        addTestCase("a refused host", \testRefused());
+        addTestCase("a refused host in a sandbox", \testRefusedInSandbox());
+        addTestCase("a refused host of a pool", \testPool());
+        addTestCase("a host set later", \testSetHost());
+        addTestCase("a normal host", \testNormal());
+        set_return_value(main());
+    }
+
+    #! returns the configuration of a connection to the given host; port 1 has no server
+    static hash<auto> getConfig(string host) {
+        return {
+            "type": Driver,
+            "host": host,
+            "port": 1,
+            "db": "nothing",
+            "user": "nobody",
+            "pass": "sample",
+            "options": {"connect-timeout": 5},
+        };
+    }
+
+    #! opens the datasource; returns the exception
+    static *hash<ExceptionInfo> tryOpen(AbstractDatasource ds) {
+        try {
+            ds.open();
+            ds.close();
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
+        }
+    }
+
+    #! checks that the host was refused by the driver
+    assertRefused(*hash<ExceptionInfo> ex, hash<auto> info, string label) {
+        assertEq(HostError, ex.err, label);
+        assertTrue(ex.desc.find("contains the character " + info.char + " at byte offset 0") >= 0, label + ": character");
+        # such a string can contain a password
+        assertEq(-1, ex.desc.find("db.invalid"), label + ": the host is not repeated");
+    }
+
+    testRefused() {
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertRefused(tryOpen(new Datasource(getConfig(i.value.host))), i.value, i.key);
+        }
+    }
+
+    testRefusedInSandbox() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        sm.addNetworkDeniedIPRange("192.0.2.0/24");
+        sm.setRawDatasourcePolicy(True);
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.loadModule(Driver);
+        p.parse("%modern
+nothing sub open(hash<auto> config) {
+    Datasource ds(config);
+    ds.open();
+}
+", "mysql-host");
+        p.setSandboxManager(sm);
+        # the error of the driver shows that the host is refused before its name is resolved
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            *hash<ExceptionInfo> ex;
+            try {
+                p.callFunction("open", getConfig(i.value.host));
+            } catch (hash<ExceptionInfo> ex0) {
+                ex = ex0;
+            }
+            assertRefused(ex, i.value, i.key);
+        }
+    }
+
+    testPool() {
+        *hash<ExceptionInfo> ex;
+        try {
+            DatasourcePool pool(getConfig(Refused.semicolon.host) + {"min": 1, "max": 2});
+            pool.getServerVersion();
+        } catch (hash<ExceptionInfo> ex0) {
+            ex = ex0;
+        }
+        assertRefused(ex, Refused.semicolon, "pool");
+    }
+
+    testSetHost() {
+        Datasource ds(getConfig("127.0.0.1"));
+        ds.setHostName(Refused."equals sign".host);
+        assertRefused(tryOpen(ds), Refused."equals sign", "setHostName()");
+        # the datasource can be used with another host
+        ds.setHostName("127.0.0.1");
+        *hash<ExceptionInfo> ex = tryOpen(ds);
+        assertEq("DBI:MYSQL:CONNECT-ERROR", ex.err, "after the host was corrected");
+    }
+
+    testNormal() {
+        # the client library is called: it reports that no server answers on port 1
+        foreach string host in ("127.0.0.1", "::1") {
+            *hash<ExceptionInfo> ex = tryOpen(new Datasource(getConfig(host)));
+            assertEq("DBI:MYSQL:CONNECT-ERROR", ex.err, host);
+        }
+    }
+}

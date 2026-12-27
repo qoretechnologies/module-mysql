@@ -41,6 +41,8 @@ cmake .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
 "${CXX:-c++}" -std=c++17 "../test/mysql-diagnostic.cpp" -o mysql-diagnostic-test
 ./mysql-diagnostic-test
+"${CXX:-c++}" -std=c++17 "../test/mysql-host.cpp" -o mysql-host-test
+./mysql-host-test
 make install
 
 # add Qore user and group

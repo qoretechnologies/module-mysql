@@ -30,6 +30,7 @@
 #include <qore/Qore.h>
 #include <qore/QoreSandboxManager.h>
 
+#include "MysqlHost.h"
 #include "MysqlRedact.h"
 
 #include <mysql.h>

@@ -1,4 +1,10 @@
 -----------
+Version 2.5
+-----------
+
+* a host name with a semicolon, an equals sign, or a control character is refused
+
+-----------
 Version 2.4
 -----------
 
