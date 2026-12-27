@@ -545,7 +545,8 @@ static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode*
         return -1;
     }
     if (socket.getType() == NT_STRING) {
-        const char* path = socket.get<const QoreStringNode>()->c_str();
+        QoreStringDataHelper socket_path(socket);
+        const char* path = socket_path.c_str();
 #if defined(QORE_HAS_DBI_PIN_CONNECT_PATH) && defined(__linux__)
         // the socket is pinned and connected to in the directory checked, whatever its path names after the check
         // (qore#7604); the library uses the path only to connect (a reconnect is a new connection, checked again)
@@ -621,8 +622,9 @@ static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode*
                     return -1;
                 }
             }
-            const char* addr = addresses->retrieveEntry(i).get<const QoreStringNode>()->c_str();
-            if (mysql_connect_cancellable(db, ds, addr, port, nullptr, xsink)) {
+            QoreStringDataHelper addr(addresses->retrieveEntry(i));
+            assert(addr);
+            if (mysql_connect_cancellable(db, ds, addr.c_str(), port, nullptr, xsink)) {
                 return 0;
             }
             if (*xsink || !mysql_unreachable(db)) {
