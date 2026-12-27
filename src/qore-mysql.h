@@ -87,7 +87,8 @@ static inline int qore_mysql_parse_no_process_defaults(const QoreValue& v, bool&
             break;
         }
         case NT_STRING: {
-            QoreString str(*v.get<const QoreStringNode>());
+            QoreStringDataHelper value(v);
+            QoreString str(value.c_str(), value.size(), value.getEncoding());
             str.trim();
             static const char* const on_text[] = {"true", "yes", "on", "1"};
             static const char* const off_text[] = {"false", "no", "off", "0"};
