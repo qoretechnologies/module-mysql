@@ -4,6 +4,9 @@
 
     @tableofcontents
 
+    @section mysql2_5 mysql Driver Version 2.5
+    - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
+
     @section mysql2_4 mysql Driver Version 2.4
     - added the \c no-process-defaults option: the login uses only the user name and password of the datasource, and no
       value of the process (see @ref mysql_process_defaults)
@@ -18,7 +21,6 @@
     - \c SQLStatement::describe() returns an empty hash for a statement without result columns, as with the other
       drivers, instead of raising \c DBI:MYSQL-DESCRIBE-ERROR (see @ref mysqlcapabilitiesguide)
       (<a href="https://github.com/qoretechnologies/qore/issues/10030">issue 10030</a>)
-    - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
 
     @section mysql2_3 mysql Driver Version 2.3
     - a lost reply to a commit sets \c commit_outcome_unknown in the exception argument

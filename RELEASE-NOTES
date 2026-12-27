@@ -1,9 +1,14 @@
 -----------
+Version 2.5
+-----------
+
+* a host name with a semicolon, an equals sign, or a control character is refused
+
+-----------
 Version 2.4
 -----------
 
 * SQLStatement::describe() returns an empty hash for a statement without result columns (qore#10030).
-* a host name with a semicolon, an equals sign, or a control character is refused
 
 -----------
 Version 2.3

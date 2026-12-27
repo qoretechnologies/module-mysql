@@ -118,6 +118,8 @@ Datasource ds("mysql:app/pass@orders%db.internal:3306{no-process-defaults=True}"
     \c DBI:MYSQL:HOST-ERROR before the client library is called.  This applies to every connection, with or without a
     sandbox, and with every client library.
 
+    @since mysql driver 2.5
+
     @section mysql_connect_timeout Connection establishment
 
     The \c connect-timeout option accepts an integer from 0 to 2147483 seconds (default 0, the native
