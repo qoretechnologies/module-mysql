@@ -353,7 +353,7 @@ static MYSQL* mysql_connect_cancellable(MYSQL* db, Datasource* ds, const char* h
 #if defined(HAVE_MYSQL_REAL_CONNECT_START) && defined(_QORE_HAS_CANCELLABLE_POLL)
     if (mysql_options(db, MYSQL_OPT_NONBLOCK, nullptr)) {
         xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not enable nonblocking connection: %s",
-            MysqlDiagnostic(*ds, db).text.c_str());
+            MysqlDiagnostic(*ds, db, true).text.c_str());
         return nullptr;
     }
     MYSQL* result = nullptr;
@@ -394,7 +394,7 @@ static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
             }
             if (mysql_options(db, MYSQL_OPT_CONNECT_TIMEOUT, &timeout)) {
                 xsink->raiseException("DBI:MYSQL:INIT-ERROR", "could not set connection timeout: %s",
-                    MysqlDiagnostic(*ds, db).text.c_str());
+                    MysqlDiagnostic(*ds, db, true).text.c_str());
                 mysql_close(db);
                 return nullptr;
             }
@@ -403,7 +403,8 @@ static MYSQL* qore_mysql_new_handle(Datasource* ds, ExceptionSink* xsink) {
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
     unsigned int local_infile = 1;
     if (mysql_options(db, MYSQL_OPT_LOCAL_INFILE, &local_infile)) {
-        MysqlDiagnostic(*ds, db).raise(xsink, "DBI:MYSQL:INIT-ERROR", "could not enable guarded LOCAL INFILE support: ");
+        MysqlDiagnostic(*ds, db, true).raise(xsink, "DBI:MYSQL:INIT-ERROR",
+            "could not enable guarded LOCAL INFILE support: ");
         mysql_close(db);
         return nullptr;
     }
@@ -424,9 +425,13 @@ static int mysql_check_host(const Datasource* ds, ExceptionSink* xsink) {
     if (!invalid) {
         return 0;
     }
-    xsink->raiseException("DBI:MYSQL:HOST-ERROR", "the host name of the MySQL connection contains the character 0x%02x "
-        "at byte offset %d; a host name cannot contain a semicolon, an equals sign, or a control character",
-        static_cast<unsigned int>(static_cast<unsigned char>(*invalid)), static_cast<int>(invalid - host));
+    if (qore_dbi_msg_restricted()) {
+        xsink->raiseException("DBI:MYSQL:HOST-ERROR", "the host name of the MySQL connection is not valid");
+    } else {
+        xsink->raiseException("DBI:MYSQL:HOST-ERROR", "the host name of the MySQL connection contains the character "
+            "0x%02x at byte offset %d; a host name cannot contain a semicolon, an equals sign, or a control character",
+            static_cast<unsigned int>(static_cast<unsigned char>(*invalid)), static_cast<int>(invalid - host));
+    }
     return -1;
 }
 
@@ -572,8 +577,11 @@ static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode*
                     close(sfd);
                 }
                 if (link) {
-                    xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "Access to '%s' denied: the path changed while "
-                        "it was checked", path);
+                    QoreStringMaker full_desc("Access to '%s' denied: the path changed while it was checked", path);
+                    qore_dbi_raise_connect_denied(xsink, "FILESYSTEM-ACCESS-DENIED",
+                        "the MySQL connection socket path was denied by the filesystem policy", full_desc.c_str());
+                } else if (qore_dbi_msg_restricted()) {
+                    xsink->raiseException("DBI:MYSQL:CONNECT-ERROR", "cannot connect to the mysql server");
                 } else if (have_stat) {
                     xsink->raiseException("DBI:MYSQL:CONNECT-ERROR", "'%s' is not a UNIX socket", path);
                 } else {
@@ -633,7 +641,7 @@ static int mysql_connect_checked(MYSQL*& db, Datasource* ds, const QoreListNode*
         }
     }
     if (!*xsink) {
-        MysqlDiagnostic(*ds, db).raise(xsink, "DBI:MYSQL:CONNECT-ERROR");
+        MysqlDiagnostic(*ds, db, true).raise(xsink, "DBI:MYSQL:CONNECT-ERROR");
     }
     mysql_close(db);
     db = nullptr;
@@ -694,7 +702,7 @@ MYSQL* qore_mysql_init(Datasource* ds, ExceptionSink* xsink) {
 #endif
     if (!mysql_connect_cancellable(db, ds, ds->getHostName(), port, nullptr, xsink)) {
         if (!*xsink) {
-            MysqlDiagnostic(*ds, db).raise(xsink, "DBI:MYSQL:CONNECT-ERROR");
+            MysqlDiagnostic(*ds, db, true).raise(xsink, "DBI:MYSQL:CONNECT-ERROR");
         }
         mysql_close(db);
         return nullptr;
@@ -748,7 +756,7 @@ MYSQL* qore_mysql_init(Datasource* ds, ExceptionSink* xsink) {
 #endif
     if (qore_check_cancel(xsink, "initializing the MySQL connection") || init_error) {
         if (!*xsink) {
-            MysqlDiagnostic(*ds, db).raise(xsink, "DBI:MYSQL:INIT-ERROR");
+            MysqlDiagnostic(*ds, db, true).raise(xsink, "DBI:MYSQL:INIT-ERROR");
         }
         mysql_close(db);
         return nullptr;

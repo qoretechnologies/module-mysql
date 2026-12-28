@@ -30,6 +30,10 @@
 #include <qore/Qore.h>
 #include <qore/QoreSandboxManager.h>
 
+#ifndef QORE_HAS_DBI_CONNECT_DENIED_MSG
+#error "qore-mysql-module requires Qore headers providing qore_dbi_msg_restricted() and qore_dbi_raise_connect_denied() (QORE_HAS_DBI_CONNECT_DENIED_MSG)"
+#endif
+
 #include "MysqlHost.h"
 #include "MysqlRedact.h"
 
@@ -416,11 +420,13 @@ DLLLOCAL int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collatio
     @return the exception argument hash; always returns a value
 */
 static inline QoreHashNode* qore_mysql_make_error_arg(unsigned int errnum, const char* sqlstate,
-        const char* diag, ExceptionSink* xsink) {
+        const char* diag, ExceptionSink* xsink, bool include_diag = true) {
     ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
     arg->setKeyValue(QORE_MYSQL_ALTERR, new QoreStringNode(sqlstate ? sqlstate : ""), xsink);
     arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
-    arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
+    if (include_diag) {
+        arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
+    }
     return arg.release();
 }
 
@@ -445,24 +451,97 @@ static inline bool qore_mysql_reply_lost(unsigned int code) {
     }
 }
 
+//! returns true if the MySQL/MariaDB error code or SQLSTATE indicates a broken or lost connection (qore#10174)
+static inline bool qore_mysql_connection_lost(unsigned int code, const char* state) {
+    if (qore_mysql_reply_lost(code)) {
+        return true;
+    }
+    switch (code) {
+        case CR_SERVER_GONE_ERROR:
+        case CR_CONNECTION_ERROR:
+        case CR_CONN_HOST_ERROR:
+        case CR_UNKNOWN_HOST:
+        case CR_IPSOCK_ERROR:
+        case CR_SOCKET_CREATE_ERROR:
+#ifdef ER_SERVER_SHUTDOWN
+        case ER_SERVER_SHUTDOWN:
+#endif
+#ifdef ER_FORCING_CLOSE
+        case ER_FORCING_CLOSE:
+#endif
+#ifdef ER_ABORTING_CONNECTION
+        case ER_ABORTING_CONNECTION:
+#endif
+            return true;
+        default:
+            break;
+    }
+    // SQLSTATE class "08" is Connection Exception (e.g. 08S01, 08004, 08003)
+    if (state && state[0] == '0' && state[1] == '8') {
+        return true;
+    }
+    return false;
+}
+
 //! Snapshot the native diagnostic before formatting the exception description or its structured argument.
 struct MysqlDiagnostic {
     unsigned int code;
     const char* state;
     std::string text;
+    bool omit_diag = false;
 
-    MysqlDiagnostic(const Datasource& ds, MYSQL* db)
-        : code(mysql_errno(db)), state(mysql_sqlstate(db)),
-          text(mysql_mask_diagnostic(mysql_error(db), ds.getUsername(), ds.getPassword(), ds.getDBName())) {
+    MysqlDiagnostic(const Datasource& ds, MYSQL* db, bool connecting = false)
+        : code(mysql_errno(db)), state(mysql_sqlstate(db)) {
+        init(ds, mysql_error(db), connecting);
     }
 
     MysqlDiagnostic(const Datasource& ds, MYSQL_STMT* stmt)
-        : code(mysql_stmt_errno(stmt)), state(mysql_stmt_sqlstate(stmt)),
-          text(mysql_mask_diagnostic(mysql_stmt_error(stmt), ds.getUsername(), ds.getPassword(), ds.getDBName())) {
+        : code(mysql_stmt_errno(stmt)), state(mysql_stmt_sqlstate(stmt)) {
+        init(ds, mysql_stmt_error(stmt), false);
+    }
+
+    void init(const Datasource& ds, const char* raw_msg, bool connecting) {
+        // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
+        // with machine-readable error code / SQLSTATE and omit alterr_diag so no client library or server text is
+        // exposed (qore#10174)
+        if (qore_dbi_msg_restricted() && (connecting || qore_mysql_connection_lost(code, state))) {
+            omit_diag = true;
+            bool has_server_code = code > 0 && code < CR_MIN_ERROR;
+            bool has_state = state && *state && strcmp(state, "00000");
+            if (connecting) {
+                if (has_server_code) {
+                    if (has_state) {
+                        QoreStringMaker msg("the mysql server refused the connection (error %u, SQLSTATE %s)",
+                            code, state);
+                        text = msg.c_str();
+                    } else {
+                        QoreStringMaker msg("the mysql server refused the connection (error %u)", code);
+                        text = msg.c_str();
+                    }
+                } else {
+                    text = "cannot connect to the mysql server";
+                }
+            } else {
+                if (has_server_code) {
+                    if (has_state) {
+                        QoreStringMaker msg("the connection to the mysql server was lost (error %u, SQLSTATE %s)",
+                            code, state);
+                        text = msg.c_str();
+                    } else {
+                        QoreStringMaker msg("the connection to the mysql server was lost (error %u)", code);
+                        text = msg.c_str();
+                    }
+                } else {
+                    text = "the connection to the mysql server was lost";
+                }
+            }
+            return;
+        }
+        text = mysql_mask_diagnostic(raw_msg, ds.getUsername(), ds.getPassword(), ds.getDBName());
     }
 
     QoreHashNode* arg(ExceptionSink* xsink) const {
-        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink);
+        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink, !omit_diag);
     }
 
     void raise(ExceptionSink* xsink, const char* id, const char* prefix = "") const {
@@ -470,6 +549,10 @@ struct MysqlDiagnostic {
     }
 
     void raiseNumbered(ExceptionSink* xsink, const char* id) const {
+        if (omit_diag) {
+            xsink->raiseExceptionArg(id, arg(xsink), "%s", text.c_str());
+            return;
+        }
         xsink->raiseExceptionArg(id, arg(xsink), "error %u: %s", code, text.c_str());
     }
 };
