@@ -451,6 +451,19 @@ static inline bool qore_mysql_reply_lost(unsigned int code) {
     }
 }
 
+//! returns true if the MySQL/MariaDB error code belongs to the client library (not the server; qore#10174)
+static inline bool qore_mysql_is_client_error(unsigned int code) {
+    // standard MySQL/MariaDB client error range (2000..2999)
+    if (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) {
+        return true;
+    }
+    // MariaDB Connector/C client error range (5000..5999, e.g. CR_EVENT_CREATE_FAILED..CR_MARIADB_LAST_ERROR)
+    if (code >= 5000 && code <= 5999) {
+        return true;
+    }
+    return false;
+}
+
 //! returns true if the MySQL/MariaDB error code or SQLSTATE indicates a broken or lost connection (qore#10174)
 static inline bool qore_mysql_connection_lost(unsigned int code, const char* state) {
     if (qore_mysql_reply_lost(code)) {
@@ -463,15 +476,25 @@ static inline bool qore_mysql_connection_lost(unsigned int code, const char* sta
         case CR_UNKNOWN_HOST:
         case CR_IPSOCK_ERROR:
         case CR_SOCKET_CREATE_ERROR:
-#ifdef ER_SERVER_SHUTDOWN
-        case ER_SERVER_SHUTDOWN:
+#ifdef CR_ERR_NET_WRITE
+        case CR_ERR_NET_WRITE:
 #endif
-#ifdef ER_FORCING_CLOSE
-        case ER_FORCING_CLOSE:
+#ifdef CR_ERR_NET_UNCOMPRESS
+        case CR_ERR_NET_UNCOMPRESS:
 #endif
-#ifdef ER_ABORTING_CONNECTION
-        case ER_ABORTING_CONNECTION:
-#endif
+        case 1053: // ER_SERVER_SHUTDOWN
+        case 1077: // ER_NORMAL_SHUTDOWN
+        case 1079: // ER_SHUTDOWN_COMPLETE
+        case 1080: // ER_FORCING_CLOSE
+        case 1152: // ER_ABORTING_CONNECTION
+        case 1158: // ER_NET_READ_ERROR
+        case 1159: // ER_NET_READ_INTERRUPTED
+        case 1160: // ER_NET_ERROR_ON_WRITE
+        case 1161: // ER_NET_WRITE_INTERRUPTED
+        case 1184: // ER_NEW_ABORTING_CONNECTION
+        case 1927: // ER_CONNECTION_KILLED (MariaDB, SQLSTATE 70100)
+        case 3169: // ER_SESSION_WAS_KILLED (MySQL 8, SQLSTATE HY000)
+        case 4031: // ER_CLIENT_INTERACTION_TIMEOUT (MySQL 8, SQLSTATE HY000)
             return true;
         default:
             break;
@@ -506,7 +529,7 @@ struct MysqlDiagnostic {
         // exposed (qore#10174)
         if (qore_dbi_msg_restricted() && (connecting || qore_mysql_connection_lost(code, state))) {
             omit_diag = true;
-            bool has_server_code = code > 0 && code < CR_MIN_ERROR;
+            bool has_server_code = code > 0 && !qore_mysql_is_client_error(code);
             bool has_state = state && *state && strcmp(state, "00000");
             if (connecting) {
                 if (has_server_code) {
