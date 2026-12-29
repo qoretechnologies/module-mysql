@@ -120,6 +120,49 @@ static inline int qore_mysql_parse_no_process_defaults(const QoreValue& v, bool&
     return -1;
 }
 
+//! Parses and validates the max_response_size option (integer >= 0, or strict base-10 integer string for datasource strings; qore#10299)
+static inline int qore_mysql_parse_max_response_size(const QoreValue& v, int64& limit, ExceptionSink* xsink) {
+    if (v.getType() == NT_INT) {
+        int64 val = v.getAsBigInt();
+        if (val < 0) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                static_cast<long long>(val));
+            return -1;
+        }
+        limit = val;
+        return 0;
+    }
+    if (v.getType() == NT_STRING) {
+        QoreStringDataHelper value(v);
+        QoreString str(value.c_str(), value.size(), value.getEncoding());
+        str.trim();
+        const char* s = str.c_str();
+        if (!s || !*s) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got empty string)");
+            return -1;
+        }
+        if (*s == '-') {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be >= 0 (got '%s')", s);
+            return -1;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long val = strtoll(s, &end, 10);
+        if (errno == ERANGE || !end || end == s || *end != '\0' || val < 0) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got '%s')", s);
+            return -1;
+        }
+        limit = static_cast<int64>(val);
+        return 0;
+    }
+    xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+        "max_response_size must be a non-negative integer (got type '%s')", v.getTypeName());
+    return -1;
+}
+
 //! Determines if the options of a datasource ask for a login without any value of the process
 /** The name of the option is compared without regard to case, as setOption() and the DBI layer do.  If it is given more
     than once in different spellings, one true value is enough.
@@ -259,6 +302,23 @@ public:
    }
 
    DLLLOCAL int bind(MYSQL_STMT *stmt);
+   //! Rebinds string/BLOB columns with zero-length buffers before draining unread rows so no previously stolen
+   //! or freed buffer pointer can ever be written by mysql_stmt_fetch() (qore#10299).
+   DLLLOCAL int bindZeroLengthForDrain(MYSQL_STMT* stmt) {
+      if (!bindbuf || !num_fields) {
+         return 0;
+      }
+      for (int i = 0; i < num_fields; ++i) {
+         if (bindbuf[i].buffer_type == MYSQL_TYPE_STRING || bindbuf[i].buffer_type == MYSQL_TYPE_BLOB) {
+            if (bindbuf[i].buffer) {
+               free(bindbuf[i].buffer);
+               bindbuf[i].buffer = nullptr;
+            }
+            bindbuf[i].buffer_length = 0;
+         }
+      }
+      return mysql_stmt_bind_result(stmt, bindbuf) ? -1 : 0;
+   }
    DLLLOCAL QoreValue getBoundColumnValue(int i, bool destructive = false);
 
    //! Counts server payload bytes plus 8 bytes per cell (minimum 8 bytes per row) for the current row (qore#10299)
@@ -843,14 +903,7 @@ public:
             return qore_mysql_parse_no_process_defaults(val, no_process_defaults, xsink);
         }
         if (!strcasecmp(opt, QORE_MYSQL_OPT_MAX_RESPONSE_SIZE)) {
-            int64 limit = val.getAsBigInt();
-            if (limit < 0) {
-                xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
-                    static_cast<long long>(limit));
-                return -1;
-            }
-            max_response_size = limit;
-            return 0;
+            return qore_mysql_parse_max_response_size(val, max_response_size, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
