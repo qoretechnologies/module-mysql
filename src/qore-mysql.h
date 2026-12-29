@@ -793,6 +793,8 @@ public:
     unsigned int connect_timeout = 0;
     //! maximum result size in bytes for a single query (0 = no limit; qore#10299)
     int64 max_response_size = 0;
+    //! true when a statement close aborted the socket because an unread rest exceeded the drain cap (qore#10299)
+    bool aborted = false;
     //! the login uses no value of the process; applies when opening or reconnecting
     bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -829,8 +831,12 @@ public:
     DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, ExceptionSink* xsink) {
         // throw an exception if a transaction is in progress
         if (wasInTransaction(ds)) {
-            // the argument has the error of the statement that found the connection lost
-            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", MysqlDiagnostic(*ds, stmt).arg(xsink),
+            ReferenceHolder<QoreHashNode> arg(
+                aborted ? new QoreHashNode(autoTypeInfo) : MysqlDiagnostic(*ds, stmt).arg(xsink), xsink);
+            if (aborted) {
+                arg->setKeyValue("transaction_lost", true, xsink);
+            }
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
                 "connection to MySQL database server lost while in a transaction; transaction has been lost");
         }
 
@@ -859,6 +865,7 @@ public:
         printd(5, "mysql datasource %p reconnected after its connection was lost\n", ds);
         mysql_close(db);
         db = new_db;
+        aborted = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
         installLocalInfileHandler();
 #endif
@@ -870,6 +877,43 @@ public:
         mysql_stmt_close(stmt);
         stmt = stmt_init(xsink);
         return stmt ? 0 : -1;
+    }
+
+    //! Reconnects a connection marked aborted by a prior SQLStatement close before a non-prepared query (qore#10299).
+    DLLLOCAL int reconnectIfAborted(Datasource* ds, ExceptionSink* xsink) {
+        if (!aborted) {
+            return 0;
+        }
+        if (wasInTransaction(ds)) {
+            ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+            arg->setKeyValue("transaction_lost", true, xsink);
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
+                "connection to MySQL database server lost while in a transaction; transaction has been lost");
+            ds->connectionAborted();
+            return -1;
+        }
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        if (qore_dbi_check_reconnect(ds, xsink)) {
+            ds->connectionAborted();
+            return -1;
+        }
+#endif
+        MYSQL* new_db = qore_mysql_init(ds, xsink);
+        if (!new_db) {
+            ds->connectionAborted();
+            return -1;
+        }
+        if (!collation.empty() && mysql_set_collation(*ds, new_db, collation.c_str(), xsink)) {
+            mysql_close(new_db);
+            return -1;
+        }
+        mysql_close(db);
+        db = new_db;
+        aborted = false;
+#ifdef QORE_MYSQL_HAVE_BULK_LOAD
+        installLocalInfileHandler();
+#endif
+        return 0;
     }
 
     DLLLOCAL int commit() {
@@ -1086,7 +1130,7 @@ public:
         delete this;
     }
 
-    DLLLOCAL void reset(ExceptionSink* xsink);
+    DLLLOCAL void reset(ExceptionSink* xsink, bool allow_abort_conn = true);
 
     // returns 0=OK, -1=error and exception raised, 1=statement cannot be prepared
     DLLLOCAL int prepareAndBind(const QoreString *ostr, const QoreListNode *args, ExceptionSink* xsink);

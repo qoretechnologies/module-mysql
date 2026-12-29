@@ -23,6 +23,8 @@ class MysqlResponseSizeTest inherits QUnit::Test {
         addTestCase("unbuffered exit paths never leave Commands out of sync", \testUnbufferedExitPaths());
         addTestCase("large unread rest aborts connection cleanly without endless drain", \testLargeUnreadRest());
         addTestCase("SQLStatement close and destroy on large unread rest (no double-free)", \testSqlStatementLargeRestAbort());
+        addTestCase("SQLStatement open during ds.rollback/commit/close and DatasourcePool (no deadlock)",
+            \testSqlStatementOpenDuringDatasourceLifecycle());
         set_return_value(main());
     }
 
@@ -417,7 +419,9 @@ class MysqlResponseSizeTest inherits QUnit::Test {
                 "SQLStatement::close() abort inside transaction raises DBI:MYSQL:CONNECTION-ERROR");
             assertTrue(close_ex.arg.transaction_lost, "SQLStatement::close() abort reports transaction_lost=True");
         }
-        assertEq(1, ds.selectRow("SELECT 1 AS ok").ok, "connection recovers after SQLStatement::close() abort");
+        try { ds.rollback(); } catch () {}
+        assertEq(1, ds.selectRow("SELECT 1 AS ok").ok,
+            "connection recovers after SQLStatement::close() abort and rollback");
 
         # (b) SQLStatement deleted without calling close()
         {
@@ -437,7 +441,9 @@ class MysqlResponseSizeTest inherits QUnit::Test {
                 "SQLStatement destructor abort inside transaction raises DBI:MYSQL:CONNECTION-ERROR");
             assertTrue(dtor_ex.arg.transaction_lost, "SQLStatement destructor abort reports transaction_lost=True");
         }
-        assertEq(2, ds.selectRow("SELECT 2 AS ok").ok, "connection recovers after SQLStatement destructor abort");
+        try { ds.rollback(); } catch () {}
+        assertEq(2, ds.selectRow("SELECT 2 AS ok").ok,
+            "connection recovers after SQLStatement destructor abort and rollback");
 
         # (c) SQLStatement::close() with a second open SQLStatement on the same Datasource
         {
@@ -459,9 +465,11 @@ class MysqlResponseSizeTest inherits QUnit::Test {
             assertEq("DBI:MYSQL:CONNECTION-ERROR", close_ex.err,
                 "SQLStatement::close() with sibling stmt raises DBI:MYSQL:CONNECTION-ERROR");
             assertTrue(close_ex.arg.transaction_lost, "sibling close() abort reports transaction_lost=True");
-            # stmt2 was closed when connection aborted; leaving scope must not double-free
+            # stmt2 leaving scope must not double-free
         }
-        assertEq(3, ds.selectRow("SELECT 3 AS ok").ok, "connection recovers after SQLStatement::close() with sibling stmt");
+        try { ds.rollback(); } catch () {}
+        assertEq(3, ds.selectRow("SELECT 3 AS ok").ok,
+            "connection recovers after SQLStatement::close() with sibling stmt and rollback");
 
         # (d) SQLStatement deleted without close() with a second open SQLStatement on the same Datasource
         {
@@ -483,6 +491,149 @@ class MysqlResponseSizeTest inherits QUnit::Test {
                 "SQLStatement destructor with sibling stmt raises DBI:MYSQL:CONNECTION-ERROR");
             assertTrue(dtor_ex.arg.transaction_lost, "sibling destructor abort reports transaction_lost=True");
         }
-        assertEq(4, ds.selectRow("SELECT 4 AS ok").ok, "connection recovers after SQLStatement destructor with sibling stmt");
+        try { ds.rollback(); } catch () {}
+        assertEq(4, ds.selectRow("SELECT 4 AS ok").ok,
+            "connection recovers after SQLStatement destructor with sibling stmt and rollback");
+    }
+
+    testSqlStatementOpenDuringDatasourceLifecycle() {
+        # H4 regression test: keeping SQLStatement open after RESPONSE-SIZE-ERROR (>1 MiB unread) and calling
+        # ds.rollback(), ds.commit(), ds.close(), or DatasourcePool::rollback() must never deadlock on datasource lock.
+        Datasource setup_ds = openDs(0);
+        setup_ds.exec("CREATE TABLE IF NOT EXISTS t_stmt_h4_10299 (id INT PRIMARY KEY, s LONGTEXT)");
+        setup_ds.exec("DELETE FROM t_stmt_h4_10299");
+        string s64k = strmul("H", 64 * 1024);
+        for (int i = 1; i <= 30; ++i) {
+            setup_ds.exec("INSERT INTO t_stmt_h4_10299 (id, s) VALUES (%v, %v)", i, s64k);
+        }
+        setup_ds.commit();
+        setup_ds.close();
+        on_exit {
+            try {
+                Datasource c = openDs(0);
+                on_exit c.close();
+                c.exec("DROP TABLE IF EXISTS t_stmt_h4_10299");
+                c.commit();
+            } catch () {
+            }
+        }
+
+        # Helper running a block with a bounded timeout so any deadlock fails fast instead of hanging
+        code run_bounded = sub (string label, code fn) {
+            Queue done();
+            background sub () {
+                try {
+                    fn();
+                    done.push({"ok": True});
+                } catch (hash<ExceptionInfo> ex) {
+                    done.push({"ok": False, "ex": ex});
+                }
+            }();
+            hash<auto> res = done.get(15s);
+            assertTrue(res.ok, sprintf("%s completed without error/deadlock (ex=%y)", label, res.ex));
+        };
+
+        # 1. ds.rollback() with SQLStatement still open after >1 MiB RESPONSE-SIZE-ERROR
+        run_bounded("ds.rollback() with open SQLStatement", sub () {
+            Datasource ds = openDs(1024);
+            on_exit ds.close();
+            SQLStatement stmt(ds);
+            stmt.prepare("SELECT s FROM t_stmt_h4_10299 WHERE id >= %v ORDER BY id");
+            stmt.bind(1);
+            stmt.exec();
+            assertThrows("DBI:MYSQL:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "H4 rollback: fetchRows exceeds limit");
+            # stmt is intentionally still open here
+            try {
+                ds.rollback();
+            } catch (hash<ExceptionInfo> ex) {
+                # rollback may report lost connection/transaction; must not deadlock
+            }
+            assertEq(1, ds.selectRow("SELECT 1 AS ok").ok, "H4 rollback: subsequent query succeeds");
+        });
+
+        # 2. ds.commit() with SQLStatement still open after >1 MiB RESPONSE-SIZE-ERROR
+        run_bounded("ds.commit() with open SQLStatement", sub () {
+            Datasource ds = openDs(1024);
+            on_exit ds.close();
+            SQLStatement stmt(ds);
+            stmt.prepare("SELECT s FROM t_stmt_h4_10299 WHERE id >= %v ORDER BY id");
+            stmt.bind(1);
+            stmt.exec();
+            assertThrows("DBI:MYSQL:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "H4 commit: fetchRows exceeds limit");
+            assertThrows("DBI:MYSQL:COMMIT-ERROR", sub () {
+                ds.commit();
+            }, NOTHING, "H4 commit: commit fails cleanly while unread rest is open");
+            try {
+                ds.rollback();
+            } catch (hash<ExceptionInfo> ex) {
+            }
+            assertEq(2, ds.selectRow("SELECT 2 AS ok").ok, "H4 commit: subsequent query succeeds after rollback");
+        });
+
+        # 3. ds.close() with SQLStatement still open after >1 MiB RESPONSE-SIZE-ERROR
+        run_bounded("ds.close() with open SQLStatement", sub () {
+            Datasource ds = openDs(1024);
+            SQLStatement stmt(ds);
+            stmt.prepare("SELECT s FROM t_stmt_h4_10299 WHERE id >= %v ORDER BY id");
+            stmt.bind(1);
+            stmt.exec();
+            assertThrows("DBI:MYSQL:RESPONSE-SIZE-ERROR", sub () {
+                stmt.fetchRows(-1);
+            }, NOTHING, "H4 close: fetchRows exceeds limit");
+            try {
+                ds.close();
+            } catch (hash<ExceptionInfo> ex) {
+            }
+            assertEq(3, ds.selectRow("SELECT 3 AS ok").ok, "H4 close: subsequent query reopens and succeeds");
+            ds.close();
+        });
+
+        # 4. DatasourcePool (max=1) with SQLStatement still open: rollback returns connection to pool,
+        #    and a second thread acquires it and runs a query
+        run_bounded("DatasourcePool rollback + second thread acquisition", sub () {
+            hash<auto> parsed = parse_datasource(connstr);
+            DatasourcePool dsp({
+                "type": parsed.type,
+                "user": parsed.user,
+                "pass": parsed.pass,
+                "db": parsed.db,
+                "host": parsed.host,
+                "port": parsed.port,
+                "options": {"max_response_size": 1024},
+                "min": 1,
+                "max": 1,
+            });
+            {
+                SQLStatement stmt(dsp);
+                stmt.prepare("SELECT s FROM t_stmt_h4_10299 WHERE id >= %v ORDER BY id");
+                stmt.bind(1);
+                stmt.exec();
+                assertThrows("DBI:MYSQL:RESPONSE-SIZE-ERROR", sub () {
+                    stmt.fetchRows(-1);
+                }, NOTHING, "H4 pool: fetchRows exceeds limit");
+                try {
+                    dsp.rollback();
+                } catch (hash<ExceptionInfo> ex) {
+                }
+            }
+            # Another thread must be able to acquire the single pooled connection and run a query
+            Queue t2_q();
+            background sub () {
+                try {
+                    hash<auto> r = dsp.selectRow("SELECT 4 AS ok");
+                    dsp.rollback();
+                    t2_q.push({"ok": True, "val": r.ok});
+                } catch (hash<ExceptionInfo> ex) {
+                    t2_q.push({"ok": False, "ex": ex});
+                }
+            }();
+            hash<auto> t2_res = t2_q.get(15s);
+            assertTrue(t2_res.ok, sprintf("H4 pool: second thread acquired connection (ex=%y)", t2_res.ex));
+            assertEq(4, t2_res.val, "H4 pool: second thread query returned 4");
+        });
     }
 }

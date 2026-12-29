@@ -1425,6 +1425,14 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
     }
 #endif
 
+    if (d_mysql->aborted) {
+        ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+        arg->setKeyValue("transaction_lost", true, xsink);
+        xsink->raiseExceptionArg("DBI:MYSQL:COMMIT-ERROR", arg.release(),
+            "connection to MySQL database server was closed; transaction has been lost");
+        return -1;
+    }
+
     // calls mysql_commit() on the connection
     if (d_mysql->commit()) {
         mysql_raise_execution_error(MysqlDiagnostic(*ds, d_mysql->db), xsink, "DBI:MYSQL:COMMIT-ERROR", "COMMIT", 0);
@@ -1447,6 +1455,12 @@ static int qore_mysql_rollback(Datasource* ds, ExceptionSink* xsink) {
         return -1;
     }
 #endif
+
+    if (d_mysql->aborted) {
+        xsink->raiseException("DBI:MYSQL:ROLLBACK-ERROR",
+            "connection to MySQL database server was closed");
+        return -1;
+    }
 
     // calls mysql_rollback() on the connection
     if (d_mysql->rollback()) {
@@ -1802,7 +1816,29 @@ QoreValue MyResult::getBoundColumnValue(int i, bool destructive) {
     return n;
 }
 
-void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
+//! Returns true if the current error on \a db is a client or connection-ending error that requires aborting
+//! the connection rather than a server-side SQL error where the server ended the result cleanly (qore#10299).
+static bool qore_mysql_error_aborts_conn(MYSQL* db) {
+    unsigned int err = mysql_errno(db);
+    if (!err) {
+        return false;
+    }
+    return qore_mysql_is_client_error(err)
+        || qore_mysql_connection_lost(err, mysql_sqlstate(db), qore_mysql_is_mariadb(db));
+}
+
+//! Returns true if the current error on \a stmt (falling back to \a db) is a client or connection-ending error
+//! that requires aborting the connection rather than a server-side SQL error (qore#10299).
+static bool qore_mysql_stmt_error_aborts_conn(MYSQL_STMT* stmt, MYSQL* db) {
+    unsigned int err = mysql_stmt_errno(stmt);
+    if (err) {
+        return qore_mysql_is_client_error(err)
+            || qore_mysql_connection_lost(err, mysql_stmt_sqlstate(stmt), qore_mysql_is_mariadb(db));
+    }
+    return qore_mysql_error_aborts_conn(db);
+}
+
+void QoreMysqlBindGroup::reset(ExceptionSink* xsink, bool allow_abort_conn) {
    if (bind) {
       delete [] bind;
       bind = 0;
@@ -1813,7 +1849,7 @@ void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
       // If a response-size limit was exceeded on an unbuffered prepared statement, drain up to
       // QORE_MYSQL_MAX_DRAIN_BYTES so small remaining results keep the connection and any open transaction
       // intact; if the unread rest exceeds the cap, shut down the socket before mysql_stmt_close() so it
-      // returns immediately without draining an unbounded rest, then abort the connection (qore#10299).
+      // returns immediately without draining an unbounded rest (qore#10299).
       if (myres.wasLimitExceeded() && mydata && mydata->db) {
          // Rebind string/BLOB columns with 0-length buffers so libmysqlclient never writes into any
          // buffer that may have been stolen or freed (qore#10299).
@@ -1827,7 +1863,7 @@ void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
                   break;
                }
                if (frc && frc != MYSQL_DATA_TRUNCATED) {
-                  abort_conn = true;
+                  abort_conn = qore_mysql_stmt_error_aborts_conn(stmt, mydata->db);
                   break;
                }
                drained += myres.currentRowBytes();
@@ -1839,6 +1875,9 @@ void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
          }
          if (abort_conn) {
             qore_mysql_shutdown_socket(mydata->db);
+            if (!allow_abort_conn) {
+               mydata->aborted = true;
+            }
          }
       }
       mysql_stmt_close(stmt);
@@ -1873,7 +1912,12 @@ void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
          xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
             "connection to MySQL database server closed while in a transaction; transaction has been lost");
       }
-      abort_ds->connectionAborted();
+      // For SQLStatement::close(), the caller may already hold the datasource's non-recursive lock m (e.g.
+      // inside ds.rollback() or ds.close() -> transactionDone()), so never call connectionAborted() here; the
+      // shut-down socket makes the next operation take the standard lost-connection path (qore#10299).
+      if (allow_abort_conn) {
+         abort_ds->connectionAborted();
+      }
    }
 }
 
@@ -1888,6 +1932,12 @@ int QoreMysqlBindGroup::prepare(bool unsupported_ok, ExceptionSink* xsink) {
    }
 
    bool reconnected = false;
+   if (mydata->aborted) {
+      if (qore_check_cancel(xsink) || mydata->reconnect(ds, stmt, xsink)) {
+         return -1;
+      }
+      reconnected = true;
+   }
    while (mysql_stmt_prepare(stmt, str->getBuffer(), str->strlen())) {
       // read the error from the statement; a client-side statement error is not reported on the
       // connection at all
@@ -2222,6 +2272,12 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
 
     // Check for interrupt before query execution
     if (qore_check_cancel(xsink)) {
+        return -1;
+    }
+
+    if (mydata->aborted) {
+        xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR",
+            "connection to MySQL database server was closed");
         return -1;
     }
 
@@ -3050,9 +3106,10 @@ static int mysql_stmt_api_close(SQLStatement* stmt, ExceptionSink* xsink) {
    QoreMysqlPreparedStatement* bg = (QoreMysqlPreparedStatement*)stmt->getPrivateData();
    assert(bg);
 
-   // Detach before reset() so Datasource::connectionAborted() cannot re-enter close() on this statement (qore#10299)
+   // Detach before reset() so transactionDone() cannot re-enter close() on this statement, and pass
+   // allow_abort_conn=false because close() may already be running under the datasource lock (qore#10299).
    stmt->setPrivateData(0);
-   bg->reset(xsink);
+   bg->reset(xsink, false);
    delete bg;
    return *xsink ? -1 : 0;
 }
@@ -3114,17 +3171,6 @@ static QoreValue mysql_to_qore(const MYSQL_FIELD& f, char* row, unsigned long le
 
     // the rest defaults to string
     return new QoreStringNode(row, conn.ds.getQoreEncoding());
-}
-
-//! Returns true if the current error on \a db is a client or connection-ending error that requires aborting
-//! the connection rather than a server-side SQL error where the server ended the result cleanly (qore#10299).
-static bool qore_mysql_error_aborts_conn(MYSQL* db) {
-    unsigned int err = mysql_errno(db);
-    if (!err) {
-        return false;
-    }
-    return qore_mysql_is_client_error(err)
-        || qore_mysql_connection_lost(err, mysql_sqlstate(db), qore_mysql_is_mariadb(db));
 }
 
 //! RAII guard for a MYSQL_RES obtained from mysql_store_result() or mysql_use_result() (qore#10299).
@@ -3354,6 +3400,10 @@ static QoreValue qore_mysql_do_sql(const QoreMysqlConnection& conn, const QoreSt
     if (!tqstr)
         return QoreValue();
 
+    if (const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
+        return QoreValue();
+    }
+
     const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
         mysql_raise_execution_error(MysqlDiagnostic(conn.ds, conn.db), xsink, "DBI:MYSQL:SELECT-ERROR",
@@ -3388,6 +3438,10 @@ static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, c
     TempEncodingHelper tqstr(qstr, conn.ds.getQoreEncoding(), xsink);
     if (!tqstr)
         return 0;
+
+    if (const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
+        return 0;
+    }
 
     const unsigned status = conn.db->server_status;
     if (mysql_query(conn.db, tqstr->getBuffer())) {
