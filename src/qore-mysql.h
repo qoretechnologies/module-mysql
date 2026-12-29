@@ -63,6 +63,7 @@ typedef bool my_bool;
 #define MYSQL_OPT_COLLATION "collation"
 #define QORE_MYSQL_OPT_CONNECT_TIMEOUT "connect-timeout"
 #define QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
+#define QORE_MYSQL_OPT_MAX_RESPONSE_SIZE "max_response_size"
 
 //! Reads a value of the no-process-defaults option
 /** An option in a datasource string is text, which the conversions of Qore do not read as a boolean, so the text is read
@@ -179,6 +180,9 @@ private:
    } *bi;
    QoreMysqlConnection* conn;
    const QoreEncoding* enc;
+   uint64_t total_bytes = 0;
+   int64 max_response_size = 0;
+   bool limit_exceeded = false;
 
 public:
    DLLLOCAL MyResult(QoreMysqlConnection* c, const QoreEncoding* n_enc)
@@ -221,6 +225,9 @@ public:
       // after the buffers, which are freed by column
       field.clear();
       num_fields = 0;
+      total_bytes = 0;
+      max_response_size = 0;
+      limit_exceeded = false;
    }
 
    //! copies the description of the statement's result columns; a statement without a result has none
@@ -253,6 +260,44 @@ public:
 
    DLLLOCAL int bind(MYSQL_STMT *stmt);
    DLLLOCAL QoreValue getBoundColumnValue(int i, bool destructive = false);
+
+   //! Counts server payload bytes plus 8 bytes per cell (minimum 8 bytes per row) for the current row (qore#10299)
+   DLLLOCAL uint64_t currentRowBytes() const {
+      if (num_fields <= 0) {
+         return 8;
+      }
+      uint64_t row_bytes = 0;
+      for (int i = 0; i < num_fields; ++i) {
+         row_bytes += (bi[i].mnull ? 0 : static_cast<uint64_t>(bi[i].mlen)) + 8;
+      }
+      return row_bytes;
+   }
+
+   //! Checks and accumulates the current row's size against max_response_size (qore#10299)
+   DLLLOCAL int checkResponseSize(ExceptionSink* xsink) {
+      if (max_response_size <= 0) {
+         return 0;
+      }
+      uint64_t row_bytes = currentRowBytes();
+      uint64_t limit = static_cast<uint64_t>(max_response_size);
+      if (row_bytes > limit - total_bytes) {
+         limit_exceeded = true;
+         xsink->raiseException("DBI:MYSQL:RESPONSE-SIZE-ERROR",
+            "MySQL query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_response_size));
+         return -1;
+      }
+      total_bytes += row_bytes;
+      return 0;
+   }
+
+   DLLLOCAL bool wasLimitExceeded() const {
+      return limit_exceeded;
+   }
+
+   DLLLOCAL int64 getMaxResponseSize() const {
+      return max_response_size;
+   }
 
    DLLLOCAL bool isColumnNull(int i) const {
       return bi[i].mnull;
@@ -620,6 +665,9 @@ static inline int qore_mysql_stmt_fetch(const Datasource& ds, MYSQL_STMT* stmt, 
         MyResult* res = nullptr) {
     int rc = mysql_stmt_fetch(stmt);
     if (!rc) {
+        if (res && res->checkResponseSize(xsink)) {
+            return -1;
+        }
         return 1;
     }
     if (rc == MYSQL_NO_DATA) {
@@ -629,6 +677,9 @@ static inline int qore_mysql_stmt_fetch(const Datasource& ds, MYSQL_STMT* stmt, 
         // a string or binary value longer than its buffer is read again whole (issue #59)
         if (res) {
             if (!res->refetchTruncated(stmt, xsink)) {
+                if (res->checkResponseSize(xsink)) {
+                    return -1;
+                }
                 return 1;
             }
             if (*xsink) {
@@ -680,6 +731,8 @@ public:
     int numeric_support;
     std::string collation;
     unsigned int connect_timeout = 0;
+    //! maximum result size in bytes for a single query (0 = no limit; qore#10299)
+    int64 max_response_size = 0;
     //! the login uses no value of the process; applies when opening or reconnecting
     bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -789,6 +842,16 @@ public:
         if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
             return qore_mysql_parse_no_process_defaults(val, no_process_defaults, xsink);
         }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_MAX_RESPONSE_SIZE)) {
+            int64 limit = val.getAsBigInt();
+            if (limit < 0) {
+                xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                    static_cast<long long>(limit));
+                return -1;
+            }
+            max_response_size = limit;
+            return 0;
+        }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
             return 0;
@@ -836,6 +899,9 @@ public:
         if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
             return no_process_defaults;
         }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_MAX_RESPONSE_SIZE)) {
+            return max_response_size;
+        }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT))
             return numeric_support == OPT_NUM_OPTIMAL;
 
@@ -854,6 +920,10 @@ public:
 
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         return new QoreStringNode(tz_get_region_name(server_tz));
+    }
+
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return max_response_size;
     }
 
     DLLLOCAL int getNumeric() const {

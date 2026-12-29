@@ -1482,9 +1482,33 @@ void MyResult::setupColumns(QoreHashNode& h) {
 // the exact value size on demand in refetchTruncated() after checking bounds (qore#10299).
 static constexpr unsigned long QORE_MYSQL_INITIAL_BIND_BUF_MAX = 65536;
 
+// Maximum unread bytes drained from an unbuffered result set (mysql_use_result) or unfinished prepared
+// statement before aborting the connection instead of draining an unbounded rest (qore#10299).
+static constexpr uint64_t QORE_MYSQL_MAX_DRAIN_BYTES = 1024 * 1024;
+
+//! Shuts down the underlying socket of a MySQL connection so mysql_free_result()/mysql_stmt_close()
+//! returns immediately without draining a large remaining result over the wire (qore#10299).
+static void qore_mysql_shutdown_socket(MYSQL* db) {
+    if (!db) {
+        return;
+    }
+    int fd = static_cast<int>(mysql_get_socket(db));
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+    }
+}
+
 int MyResult::bind(MYSQL_STMT *stmt) {
     if (bindbuf)
         return 0;
+
+    max_response_size = conn ? conn->getMaxResponseSize() : 0;
+    total_bytes = 0;
+    limit_exceeded = false;
+    unsigned long init_buf_max = QORE_MYSQL_INITIAL_BIND_BUF_MAX;
+    if (max_response_size > 0 && static_cast<uint64_t>(max_response_size) < init_buf_max) {
+        init_buf_max = static_cast<unsigned long>(max_response_size);
+    }
 
     bindbuf = new MYSQL_BIND[num_fields];
     bi      = new bindInfo[num_fields];
@@ -1543,7 +1567,7 @@ int MyResult::bind(MYSQL_STMT *stmt) {
                 // this is only binary data if charsetnr == 63
                 if (field[i].charsetnr == 63) {
                     bindbuf[i].buffer_type = MYSQL_TYPE_BLOB;
-                    if (field[i].length > 0 && field[i].length <= QORE_MYSQL_INITIAL_BIND_BUF_MAX) {
+                    if (field[i].length > 0 && field[i].length <= init_buf_max) {
                         void* buf = malloc(static_cast<size_t>(field[i].length));
                         bindbuf[i].buffer = buf;
                         bindbuf[i].buffer_length = buf ? field[i].length : 0;
@@ -1559,7 +1583,7 @@ int MyResult::bind(MYSQL_STMT *stmt) {
                 // for all other types (treated as string)
             default:
                 bindbuf[i].buffer_type = MYSQL_TYPE_STRING;
-                if (field[i].length <= QORE_MYSQL_INITIAL_BIND_BUF_MAX) {
+                if (field[i].length <= init_buf_max) {
                     // the byte after the buffer that the library is given holds the terminator, which the library
                     // never writes over: a value of the column's length + 1 bytes (MySQL 8 can give a longer value
                     // than the column's length) is read again (see refetchTruncated()), not given without its
@@ -1605,6 +1629,19 @@ int MyResult::refetchTruncated(MYSQL_STMT* stmt, ExceptionSink* xsink) {
     for (int i = 0; i < num_fields; ++i) {
         if (bi[i].merror && bindbuf[i].buffer_type != MYSQL_TYPE_STRING
                 && bindbuf[i].buffer_type != MYSQL_TYPE_BLOB) {
+            return -1;
+        }
+    }
+    // Check max_response_size BEFORE reallocating buffers for any truncated column (qore#10299):
+    // mysql_stmt_fetch() has already populated bi[i].mlen with the full length of every column.
+    if (max_response_size > 0) {
+        uint64_t row_bytes = currentRowBytes();
+        uint64_t limit = static_cast<uint64_t>(max_response_size);
+        if (row_bytes > limit - total_bytes) {
+            limit_exceeded = true;
+            xsink->raiseException("DBI:MYSQL:RESPONSE-SIZE-ERROR",
+                "MySQL query result exceeded max_response_size limit of %lld bytes",
+                static_cast<long long>(max_response_size));
             return -1;
         }
     }
@@ -1772,8 +1809,40 @@ void QoreMysqlBindGroup::reset(ExceptionSink* xsink) {
    }
 
    if (stmt) {
+      // If a response-size limit was exceeded on an unbuffered prepared statement, drain up to
+      // QORE_MYSQL_MAX_DRAIN_BYTES so small remaining results keep the connection and any open transaction
+      // intact; if the unread rest exceeds the cap, shut down the socket before mysql_stmt_close() so it
+      // returns immediately without draining an unbounded rest, then abort the connection (qore#10299).
+      bool abort_conn = false;
+      if (myres.wasLimitExceeded() && mydata && mydata->db) {
+         uint64_t drained = 0;
+         while (drained <= QORE_MYSQL_MAX_DRAIN_BYTES) {
+            int frc = mysql_stmt_fetch(stmt);
+            if (frc == MYSQL_NO_DATA) {
+               break;
+            }
+            if (frc && frc != MYSQL_DATA_TRUNCATED) {
+               abort_conn = true;
+               break;
+            }
+            drained += myres.currentRowBytes();
+            if (drained > QORE_MYSQL_MAX_DRAIN_BYTES) {
+               abort_conn = true;
+               break;
+            }
+         }
+         if (abort_conn) {
+            qore_mysql_shutdown_socket(mydata->db);
+         }
+      }
       mysql_stmt_close(stmt);
       stmt = 0;
+      if (abort_conn && ds) {
+         // Must clear myres before connectionAborted() destroys mydata (QoreMysqlConnection)
+         myres.reset();
+         mydata = nullptr;
+         ds->connectionAborted();
+      }
    }
 
    if (str) {
@@ -3030,7 +3099,86 @@ static QoreValue mysql_to_qore(const MYSQL_FIELD& f, char* row, unsigned long le
     return new QoreStringNode(row, conn.ds.getQoreEncoding());
 }
 
-static QoreHashNode* get_result_set(const QoreMysqlConnection& conn, MYSQL_RES *res, ExceptionSink* xsink, bool single_row = false) {
+//! RAII guard for a MYSQL_RES obtained from mysql_store_result() or mysql_use_result() (qore#10299).
+/** For an unbuffered result (mysql_use_result), every exit path must either read the result to EOF or close the
+    connection, otherwise the next command fails with "Commands out of sync".  On early exit (response-size limit,
+    conversion error, exception, or thread cancellation), drains up to QORE_MYSQL_MAX_DRAIN_BYTES (1 MiB) without
+    allocating Qore values so small rests preserve the connection and any open transaction; if the unread rest
+    exceeds 1 MiB (or an error occurred on the wire), shuts down the socket before mysql_free_result() and calls
+    ds.connectionAborted() (rolling back any open transaction on the server and marking the datasource closed).
+*/
+class MysqlResultGuard {
+public:
+    DLLLOCAL MysqlResultGuard(const QoreMysqlConnection& c, MYSQL_RES* r, bool is_unbuffered)
+        : conn(c), res(r), unbuffered(is_unbuffered), completed(!is_unbuffered) {
+    }
+
+    DLLLOCAL void markCompleted() {
+        completed = true;
+    }
+
+    DLLLOCAL ~MysqlResultGuard() {
+        if (!res) {
+            return;
+        }
+        if (!unbuffered || completed) {
+            mysql_free_result(res);
+            return;
+        }
+        bool abort_conn = false;
+        if (mysql_errno(conn.db)) {
+            abort_conn = true;
+        } else {
+            int nfields = static_cast<int>(mysql_num_fields(res));
+            uint64_t drained = 0;
+            MYSQL_ROW row;
+            while ((row = mysql_fetch_row(res))) {
+                unsigned long* lens = mysql_fetch_lengths(res);
+                if (nfields <= 0) {
+                    drained += 8;
+                } else {
+                    for (int i = 0; i < nfields; ++i) {
+                        drained += ((row[i] && lens) ? static_cast<uint64_t>(lens[i]) : 0) + 8;
+                    }
+                }
+                if (drained > QORE_MYSQL_MAX_DRAIN_BYTES) {
+                    abort_conn = true;
+                    break;
+                }
+            }
+            if (!abort_conn && mysql_errno(conn.db)) {
+                abort_conn = true;
+            }
+        }
+        if (abort_conn) {
+            qore_mysql_shutdown_socket(conn.db);
+        }
+        mysql_free_result(res);
+        if (abort_conn) {
+            conn.ds.connectionAborted();
+        }
+    }
+
+private:
+    const QoreMysqlConnection& conn;
+    MYSQL_RES* res;
+    bool unbuffered;
+    bool completed;
+};
+
+static inline uint64_t qore_mysql_row_bytes(int num_fields, MYSQL_ROW row, const unsigned long* lengths) {
+    if (num_fields <= 0) {
+        return 8;
+    }
+    uint64_t total = 0;
+    for (int i = 0; i < num_fields; ++i) {
+        total += ((row[i] && lengths) ? static_cast<uint64_t>(lengths[i]) : 0) + 8;
+    }
+    return total;
+}
+
+static QoreHashNode* get_result_set(const QoreMysqlConnection& conn, MYSQL_RES *res, ExceptionSink* xsink,
+        bool single_row = false, MysqlResultGuard* guard = nullptr) {
     MYSQL_ROW row;
     int num_fields = mysql_num_fields(res);
     ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
@@ -3048,13 +3196,12 @@ static QoreHashNode* get_result_set(const QoreMysqlConnection& conn, MYSQL_RES *
             assign_column_value(tstr, conn.ds.getQoreEncoding(), field[i].name, **h, new QoreListNode(autoTypeInfo), &cvec);
     }
 
+    const int64 max_bytes = conn.getMaxResponseSize();
+    uint64_t total_bytes = 0;
     int rn = 0;
-    unsigned long* lengths = 0;
     while ((row = mysql_fetch_row(res))) {
-        if (!lengths) {
-            lengths = mysql_fetch_lengths(res);
-            assert(lengths);
-        }
+        unsigned long* lengths = mysql_fetch_lengths(res);
+        assert(lengths);
         rn++;
         // check for interrupt periodically (every 100 rows)
         if ((rn % 100) == 0 && qore_check_cancel(xsink)) {
@@ -3064,6 +3211,16 @@ static QoreHashNode* get_result_set(const QoreMysqlConnection& conn, MYSQL_RES *
             xsink->raiseException("DBI-SELECT-ROW-ERROR", "SQL passed to selectRow() returned more than 1 row");
             return 0;
         }
+        if (max_bytes > 0) {
+            uint64_t row_bytes = qore_mysql_row_bytes(num_fields, row, lengths);
+            if (row_bytes > static_cast<uint64_t>(max_bytes) - total_bytes) {
+                xsink->raiseException("DBI:MYSQL:RESPONSE-SIZE-ERROR",
+                    "MySQL query result exceeded max_response_size limit of %lld bytes",
+                    static_cast<long long>(max_bytes));
+                return nullptr;
+            }
+            total_bytes += row_bytes;
+        }
         for (int i = 0; i < num_fields; i++) {
             QoreValue n = mysql_to_qore(field[i], row[i], lengths[i], conn);
             //printd(5, "get_result_set() row %d col %d: %s (type=%d)=\"%s\"\n", rn, i, field[i].name, field[i].type, row[i]);
@@ -3071,14 +3228,25 @@ static QoreHashNode* get_result_set(const QoreMysqlConnection& conn, MYSQL_RES *
                 assign_column_value(tstr, conn.ds.getQoreEncoding(), field[i].name, **h, n);
             else
                 h->getKeyValue(cvec[i].c_str()).get<QoreListNode>()->push(n, xsink);
+            if (*xsink) {
+                return nullptr;
+            }
         }
+    }
+    if (max_bytes > 0 && mysql_errno(conn.db)) {
+        MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+        return nullptr;
+    }
+    if (guard) {
+        guard->markCompleted();
     }
     //printd(5, "get_result_set() conn: %p row: %p h: %p\n", &conn, row, *h);
 
     return h.release();
 }
 
-static QoreListNode* get_result_set_horiz(const QoreMysqlConnection& conn, MYSQL_RES* res, ExceptionSink* xsink) {
+static QoreListNode* get_result_set_horiz(const QoreMysqlConnection& conn, MYSQL_RES* res, ExceptionSink* xsink,
+        MysqlResultGuard* guard = nullptr) {
    MYSQL_ROW row;
    int num_fields = mysql_num_fields(res);
    ReferenceHolder<QoreListNode> l(new QoreListNode(autoTypeInfo), xsink);
@@ -3088,25 +3256,48 @@ static QoreListNode* get_result_set_horiz(const QoreMysqlConnection& conn, MYSQL
 
    QoreString tstr;
 
+   const int64 max_bytes = conn.getMaxResponseSize();
+   uint64_t total_bytes = 0;
    int rn = 0;
-   unsigned long* lengths = 0;
    while ((row = mysql_fetch_row(res))) {
-      if (!lengths) {
-         lengths = mysql_fetch_lengths(res);
-         assert(lengths);
-      }
+      unsigned long* lengths = mysql_fetch_lengths(res);
+      assert(lengths);
       rn++;
       // check for interrupt periodically (every 100 rows)
       if ((rn % 100) == 0 && qore_check_cancel(xsink)) {
          return nullptr;
       }
+      if (max_bytes > 0) {
+         uint64_t row_bytes = qore_mysql_row_bytes(num_fields, row, lengths);
+         if (row_bytes > static_cast<uint64_t>(max_bytes) - total_bytes) {
+            xsink->raiseException("DBI:MYSQL:RESPONSE-SIZE-ERROR",
+               "MySQL query result exceeded max_response_size limit of %lld bytes",
+               static_cast<long long>(max_bytes));
+            return nullptr;
+         }
+         total_bytes += row_bytes;
+      }
       ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
 
-      for (int i = 0; i < num_fields; i++)
+      for (int i = 0; i < num_fields; i++) {
          assign_column_value(tstr, conn.ds.getQoreEncoding(), field[i].name, **h, mysql_to_qore(field[i], row[i], lengths[i], conn));
+         if (*xsink) {
+            return nullptr;
+         }
+      }
 
       // add row to output
       l->push(h.release(), xsink);
+      if (*xsink) {
+         return nullptr;
+      }
+   }
+   if (max_bytes > 0 && mysql_errno(conn.db)) {
+      MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
+      return nullptr;
+   }
+   if (guard) {
+      guard->markCompleted();
    }
 
    return l.release();
@@ -3134,16 +3325,17 @@ static QoreValue qore_mysql_do_sql(const QoreMysqlConnection& conn, const QoreSt
     if (!mysql_field_count(conn.db))
         return mysql_affected_rows(conn.db);
 
-    MYSQL_RES* res = mysql_store_result(conn.db);
+    const bool unbuffered = conn.getMaxResponseSize() > 0;
+    MYSQL_RES* res = unbuffered ? mysql_use_result(conn.db) : mysql_store_result(conn.db);
     if (!res) {
         MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
         return QoreValue();
     }
-    ON_BLOCK_EXIT(mysql_free_result, res);
+    MysqlResultGuard guard(conn, res, unbuffered);
 
     return horiz
-        ? QoreValue(get_result_set_horiz(conn, res, xsink))
-        : QoreValue(get_result_set(conn, res, xsink));
+        ? QoreValue(get_result_set_horiz(conn, res, xsink, &guard))
+        : QoreValue(get_result_set(conn, res, xsink, false, &guard));
 }
 
 static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, const QoreString* qstr, const QoreListNode* args, ExceptionSink* xsink) {
@@ -3168,15 +3360,16 @@ static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, c
     if (!mysql_field_count(conn.db))
         return 0;
 
-    MYSQL_RES* res = mysql_store_result(conn.db);
+    const bool unbuffered = conn.getMaxResponseSize() > 0;
+    MYSQL_RES* res = unbuffered ? mysql_use_result(conn.db) : mysql_store_result(conn.db);
     if (!res) {
         MysqlDiagnostic(conn.ds, conn.db).raise(xsink, "DBI:MYSQL:SELECT-ERROR");
         return 0;
     }
-    ON_BLOCK_EXIT(mysql_free_result, res);
+    MysqlResultGuard guard(conn, res, unbuffered);
 
     //printd(5, "qore_mysql_do_select_row() conn: %p sql: %s\n", &conn, tqstr->c_str());
-    return get_result_set(conn, res, xsink, true);
+    return get_result_set(conn, res, xsink, true, &guard);
 }
 
 static QoreValue qore_mysql_select_rows(Datasource *ds, const QoreString* qstr, const QoreListNode* args, ExceptionSink* xsink) {
@@ -3478,6 +3671,9 @@ static void qore_mysql_module_init(QoreModuleInitContext& ctx, ExceptionSink& xs
     register_plain_option(MYSQL_OPT_COLLATION, "set the client-side collation value for the connection", stringTypeInfo);
     register_plain_option(QORE_MYSQL_OPT_CONNECT_TIMEOUT, "connection timeout in seconds; 0 uses the native "
         "client default; applies when opening or reconnecting", bigIntTypeInfo);
+    register_plain_option(QORE_MYSQL_OPT_MAX_RESPONSE_SIZE, "maximum result size in bytes for a single MySQL query "
+        "(0 = no limit, default: 0); counts server payload bytes plus 8 bytes per cell while rows arrive",
+        bigIntTypeInfo);
     // a login of the process is a part of what the code that configured the connection chooses
     register_option(QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS, "when True, the login uses only the user name and password given "
         "in the datasource and none of the process, as the login of a connection that code in a sandbox has configured "
