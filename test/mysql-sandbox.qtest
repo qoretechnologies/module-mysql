@@ -579,7 +579,7 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
 
     #! minimal MySQL v10 stand-in server for testing connect refusal, connect drop, working-connection loss, and
     #! non-fatal statement errors without an external server (qore#10174)
-    private static hash<auto> startMysqlStandIn(string mode) {
+    private static hash<auto> startMysqlStandIn(string mode, string server_ver = "8.0.0-standin") {
         Socket listener();
         listener.bind("127.0.0.1:0", True);
         listener.listen();
@@ -615,7 +615,7 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
                 # Initial Handshake Packet (protocol v10): CLIENT_PROTOCOL_41 (0x0200) | CLIENT_SECURE_CONNECTION
                 # (0x8000) | CLIENT_PLUGIN_AUTH (0x00080000)
                 binary hs = <0a>
-                    + binary("8.0.0-standin") + <00>
+                    + binary(server_ver) + <00>
                     + <01000000>
                     + binary("12345678") + <00>
                     + <00a2>     # cap_low = 0xa200 (PROTOCOL_41 | SECURE_CONNECTION | TRANSACTIONS)
@@ -645,6 +645,16 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
                 if (mode == "refuse_locked_3118") {
                     c.send(errPkt(2, 3118, "HY000",
                         "Access denied for user 'secret-mysql-user'@'10.99.88.77'. Account is locked."));
+                    c.shutdown();
+                    try {
+                        c.recvBinary(1, 1s);
+                    } catch () {
+                    }
+                    return;
+                }
+                if (mode == "refuse_tls_2142") {
+                    c.send(errPkt(2, 2142, "HY000",
+                        "Connections using insecure transport are prohibited for 'secret-mysql-user'"));
                     c.shutdown();
                     try {
                         c.recvBinary(1, 1s);
@@ -699,6 +709,11 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
                             } catch () {
                             }
                             return;
+                        }
+                        if (mode == "mariadb_trigger_4031") {
+                            c.send(errPkt(cseq + 1, 4031, "HY000",
+                                "Referenced trigger 'trg_missing' for the given action time and event type does not exist"));
+                            continue;
                         }
                         if (mode == "drop_query") {
                             c.shutdown();
@@ -771,7 +786,22 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
             assertFalse(sb_ex.desc.find("secret-mysql-user") >= 0);
         }
 
-        # 2. Connect failed without server code (peer drops before handshake)
+        # 1c. Connect refused by MariaDB server code 2142 (inside client range 2000..2999)
+        {
+            hash<auto> st = startMysqlStandIn("refuse_tls_2142", "11.4.2-MariaDB");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("the mysql server refused the connection (error 2142, SQLSTATE HY000)", sb_ex.desc);
+            assertEq(2142, sb_ex.arg.alterr_code);
+            assertEq("HY000", sb_ex.arg.alterr);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted MariaDB 2142 connect refusal must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-mysql-user") >= 0);
+        }
+
+        # 2. Connect failed without server code (peer drops before handshake): omits both alterr_code and alterr_diag
         {
             hash<auto> st = startMysqlStandIn("drop_connect");
             hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
@@ -779,9 +809,28 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
             st.done.waitForZero();
             assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
             assertEq("cannot connect to the mysql server", sb_ex.desc);
+            assertFalse(exists sb_ex.arg.alterr_code,
+                sprintf("restricted client connect failure must omit alterr_code: %y", sb_ex.arg));
             assertFalse(exists sb_ex.arg.alterr_diag,
                 sprintf("restricted connect failure must omit alterr_diag: %y", sb_ex.arg));
             assertFalse(sb_ex.desc.find("127.0.0.1") >= 0);
+        }
+        {
+            hash<auto> st = startMysqlStandIn("drop_connect");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            Datasource ds(cfg);
+            hash<ExceptionInfo> host_ex;
+            try {
+                ds.open();
+                ds.close();
+                fail("expected DBI:MYSQL:CONNECT-ERROR");
+            } catch (hash<ExceptionInfo> caught) {
+                host_ex = caught;
+            }
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", host_ex.err);
+            assertTrue(exists host_ex.arg.alterr_code && host_ex.arg.alterr_code >= 2000);
+            assertTrue(exists host_ex.arg.alterr_diag && host_ex.arg.alterr_diag.val());
         }
 
         # 3. Working connection lost with server shutdown error (ER_SERVER_SHUTDOWN 1053 / 08S01)
@@ -816,12 +865,12 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
             assertTrue(host_ex.arg.alterr_diag.find("secret-pooler-user") >= 0);
         }
 
-        # 3b. Working connection lost with non-08 SQLSTATE server codes (4031 / HY000, 1927 / 70100)
+        # 3b. Working connection lost with non-08 SQLSTATE server codes (MySQL 4031 / HY000, MariaDB 1927 / 70100)
         foreach hash<auto> row in ((
-            {"mode": "timeout_4031", "code": 4031, "state": "HY000"},
-            {"mode": "killed_1927", "code": 1927, "state": "70100"},
+            {"mode": "timeout_4031", "ver": "8.0.0-standin", "code": 4031, "state": "HY000"},
+            {"mode": "killed_1927", "ver": "11.4.2-MariaDB", "code": 1927, "state": "70100"},
         )) {
-            hash<auto> st = startMysqlStandIn(row.mode);
+            hash<auto> st = startMysqlStandIn(row.mode, row.ver);
             hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
             hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
             st.done.waitForZero();
@@ -832,6 +881,18 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
             assertFalse(exists sb_ex.arg.alterr_diag,
                 sprintf("restricted %s must omit alterr_diag: %y", row.mode, sb_ex.arg));
             assertFalse(sb_ex.desc.find("secret-pooler-user") >= 0, row.mode);
+        }
+
+        # 3c. On MariaDB, 4031 is ER_REFERENCED_TRG_DOES_NOT_EXIST (ordinary statement error on working connection)
+        {
+            hash<auto> st = startMysqlStandIn("mariadb_trigger_4031", "11.4.2-MariaDB");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq(4031, sb_ex.arg.alterr_code);
+            assertTrue(sb_ex.desc.find("trg_missing") >= 0,
+                sprintf("MariaDB 4031 must be reported as statement error: %y", sb_ex.desc));
+            assertTrue(sb_ex.arg.alterr_diag.find("trg_missing") >= 0);
         }
 
         # 4. Working connection dropped mid-query (triggers reconnect -> cannot connect) and mid-commit (lost)

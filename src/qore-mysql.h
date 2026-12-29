@@ -420,10 +420,12 @@ DLLLOCAL int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collatio
     @return the exception argument hash; always returns a value
 */
 static inline QoreHashNode* qore_mysql_make_error_arg(unsigned int errnum, const char* sqlstate,
-        const char* diag, ExceptionSink* xsink, bool include_diag = true) {
+        const char* diag, ExceptionSink* xsink, bool include_diag = true, bool include_code = true) {
     ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
     arg->setKeyValue(QORE_MYSQL_ALTERR, new QoreStringNode(sqlstate ? sqlstate : ""), xsink);
-    arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
+    if (include_code) {
+        arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
+    }
     if (include_diag) {
         arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
     }
@@ -451,8 +453,22 @@ static inline bool qore_mysql_reply_lost(unsigned int code) {
     }
 }
 
+//! returns true if the connected (or handshaked) server reports itself as MariaDB (qore#10174)
+static inline bool qore_mysql_is_mariadb(MYSQL* db) {
+    const char* info = db ? mysql_get_server_info(db) : nullptr;
+    return info && strstr(info, "MariaDB") != nullptr;
+}
+
+static inline bool qore_mysql_ds_is_mariadb(const Datasource& ds);
+
 //! returns true if the MySQL/MariaDB error code belongs to the client library (not the server; qore#10174)
 static inline bool qore_mysql_is_client_error(unsigned int code) {
+    // MariaDB server error ER_SECURE_TRANSPORT_REQUIRED (2142) falls inside 2000..2999, outside all client codes
+    // (CR_MIN_ERROR..2099); mysql_get_server_info() is cleared by Connector/C on failed connect, so classify 2142
+    // directly as a server error
+    if (code == 2142) {
+        return false;
+    }
     // standard MySQL/MariaDB client error range (2000..2999)
     if (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) {
         return true;
@@ -465,7 +481,7 @@ static inline bool qore_mysql_is_client_error(unsigned int code) {
 }
 
 //! returns true if the MySQL/MariaDB error code or SQLSTATE indicates a broken or lost connection (qore#10174)
-static inline bool qore_mysql_connection_lost(unsigned int code, const char* state) {
+static inline bool qore_mysql_connection_lost(unsigned int code, const char* state, bool is_mariadb) {
     if (qore_mysql_reply_lost(code)) {
         return true;
     }
@@ -492,10 +508,12 @@ static inline bool qore_mysql_connection_lost(unsigned int code, const char* sta
         case 1160: // ER_NET_ERROR_ON_WRITE
         case 1161: // ER_NET_WRITE_INTERRUPTED
         case 1184: // ER_NEW_ABORTING_CONNECTION
-        case 1927: // ER_CONNECTION_KILLED (MariaDB, SQLSTATE 70100)
-        case 3169: // ER_SESSION_WAS_KILLED (MySQL 8, SQLSTATE HY000)
-        case 4031: // ER_CLIENT_INTERACTION_TIMEOUT (MySQL 8, SQLSTATE HY000)
             return true;
+        case 1927: // ER_CONNECTION_KILLED (MariaDB, SQLSTATE 70100)
+            return is_mariadb;
+        case 3169: // ER_SESSION_WAS_KILLED (MySQL 8, SQLSTATE HY000)
+        case 4031: // ER_CLIENT_INTERACTION_TIMEOUT (MySQL 8, SQLSTATE HY000; in MariaDB 4031 is ER_REFERENCED_TRG_DOES_NOT_EXIST)
+            return !is_mariadb;
         default:
             break;
     }
@@ -512,22 +530,24 @@ struct MysqlDiagnostic {
     const char* state;
     std::string text;
     bool omit_diag = false;
+    bool omit_code = false;
 
     MysqlDiagnostic(const Datasource& ds, MYSQL* db, bool connecting = false)
         : code(mysql_errno(db)), state(mysql_sqlstate(db)) {
-        init(ds, mysql_error(db), connecting);
+        init(ds, mysql_error(db), connecting, qore_mysql_is_mariadb(db));
     }
 
-    MysqlDiagnostic(const Datasource& ds, MYSQL_STMT* stmt)
+    MysqlDiagnostic(const Datasource& ds, MYSQL_STMT* stmt, MYSQL* db = nullptr)
         : code(mysql_stmt_errno(stmt)), state(mysql_stmt_sqlstate(stmt)) {
-        init(ds, mysql_stmt_error(stmt), false);
+        init(ds, mysql_stmt_error(stmt), false, db ? qore_mysql_is_mariadb(db) : qore_mysql_ds_is_mariadb(ds));
     }
 
-    void init(const Datasource& ds, const char* raw_msg, bool connecting) {
+    void init(const Datasource& ds, const char* raw_msg, bool connecting, bool is_mariadb) {
         // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
         // with machine-readable error code / SQLSTATE and omit alterr_diag so no client library or server text is
-        // exposed (qore#10174)
-        if (qore_dbi_msg_restricted() && (connecting || qore_mysql_connection_lost(code, state))) {
+        // exposed; when no connection was made and the code comes from the client library, omit alterr_code too
+        // (qore#10174)
+        if (qore_dbi_msg_restricted() && (connecting || qore_mysql_connection_lost(code, state, is_mariadb))) {
             omit_diag = true;
             bool has_server_code = code > 0 && !qore_mysql_is_client_error(code);
             bool has_state = state && *state && strcmp(state, "00000");
@@ -542,6 +562,7 @@ struct MysqlDiagnostic {
                         text = msg.c_str();
                     }
                 } else {
+                    omit_code = true;
                     text = "cannot connect to the mysql server";
                 }
             } else {
@@ -564,7 +585,7 @@ struct MysqlDiagnostic {
     }
 
     QoreHashNode* arg(ExceptionSink* xsink) const {
-        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink, !omit_diag);
+        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink, !omit_diag, !omit_code);
     }
 
     void raise(ExceptionSink* xsink, const char* id, const char* prefix = "") const {
@@ -1018,5 +1039,10 @@ private:
     //! true while next() has fetched a row into the result buffers that fetchRow() returns (issue #67)
     bool have_row = false;
 };
+
+static inline bool qore_mysql_ds_is_mariadb(const Datasource& ds) {
+    const QoreMysqlConnection* conn = static_cast<const QoreMysqlConnection*>(ds.getPrivateData());
+    return conn ? qore_mysql_is_mariadb(conn->db) : false;
+}
 
 #endif // _QORE_MYSQL_H
