@@ -1477,6 +1477,11 @@ void MyResult::setupColumns(QoreHashNode& h) {
       assign_column_value(tstr, enc, field[i].name.c_str(), h, new QoreListNode);
 }
 
+// Cap initial pre-allocated bind buffer size for BLOB/string columns; larger column declarations
+// (such as LONGBLOB/LONGTEXT, where field.length is up to 4 GiB) bind a 0-length buffer and allocate
+// the exact value size on demand in refetchTruncated() after checking bounds (qore#10299).
+static constexpr unsigned long QORE_MYSQL_INITIAL_BIND_BUF_MAX = 65536;
+
 int MyResult::bind(MYSQL_STMT *stmt) {
     if (bindbuf)
         return 0;
@@ -1501,6 +1506,10 @@ int MyResult::bind(MYSQL_STMT *stmt) {
             case FIELD_TYPE_YEAR:
                 bindbuf[i].buffer_type = MYSQL_TYPE_LONGLONG;
                 bindbuf[i].buffer = malloc(sizeof(int64));
+                if (!bindbuf[i].buffer) {
+                    reset();
+                    return -1;
+                }
                 // an unsigned column is fetched as unsigned: a BIGINT UNSIGNED value of 2^63 or more does not fit
                 // a signed buffer, and the truncation ended the rows of the result (issue #57)
                 bindbuf[i].is_unsigned = (field[i].flags & UNSIGNED_FLAG) ? 1 : 0;
@@ -1511,6 +1520,10 @@ int MyResult::bind(MYSQL_STMT *stmt) {
             case FIELD_TYPE_DOUBLE:
                 bindbuf[i].buffer_type = MYSQL_TYPE_DOUBLE;
                 bindbuf[i].buffer = malloc(sizeof(double));
+                if (!bindbuf[i].buffer) {
+                    reset();
+                    return -1;
+                }
                 break;
 
                 // for datetime values
@@ -1529,21 +1542,29 @@ int MyResult::bind(MYSQL_STMT *stmt) {
             case FIELD_TYPE_LONG_BLOB:
                 // this is only binary data if charsetnr == 63
                 if (field[i].charsetnr == 63) {
-                bindbuf[i].buffer_type = MYSQL_TYPE_BLOB;
-                bindbuf[i].buffer = malloc(sizeof(char) * field[i].length);
-                bindbuf[i].buffer_length = field[i].length;
-                break;
+                    bindbuf[i].buffer_type = MYSQL_TYPE_BLOB;
+                    if (field[i].length > 0 && field[i].length <= QORE_MYSQL_INITIAL_BIND_BUF_MAX) {
+                        void* buf = malloc(static_cast<size_t>(field[i].length));
+                        bindbuf[i].buffer = buf;
+                        bindbuf[i].buffer_length = buf ? field[i].length : 0;
+                    } else {
+                        // larger or zero-length BLOB column: bind 0-length buffer so refetchTruncated()
+                        // checks the actual value length and allocates on demand
+                        bindbuf[i].buffer = nullptr;
+                        bindbuf[i].buffer_length = 0;
+                    }
+                    break;
                 }
 
                 // for all other types (treated as string)
             default:
                 bindbuf[i].buffer_type = MYSQL_TYPE_STRING;
-                {
+                if (field[i].length <= QORE_MYSQL_INITIAL_BIND_BUF_MAX) {
                     // the byte after the buffer that the library is given holds the terminator, which the library
                     // never writes over: a value of the column's length + 1 bytes (MySQL 8 can give a longer value
                     // than the column's length) is read again (see refetchTruncated()), not given without its
-                    // terminator; the length is limited so that the size with the terminator cannot wrap
-                    unsigned long blen = field[i].length < ULONG_MAX ? field[i].length : ULONG_MAX - 1;
+                    // terminator
+                    unsigned long blen = field[i].length;
                     void* buf = malloc(static_cast<size_t>(blen) + 1);
                     bindbuf[i].buffer = buf;
                     if (buf) {
@@ -1554,6 +1575,10 @@ int MyResult::bind(MYSQL_STMT *stmt) {
                         // again, which reports an allocation that fails
                         bindbuf[i].buffer_length = 0;
                     }
+                } else {
+                    // larger string/TEXT column: bind 0-length buffer so refetchTruncated() allocates on demand
+                    bindbuf[i].buffer = nullptr;
+                    bindbuf[i].buffer_length = 0;
                 }
                 break;
         }
@@ -1594,6 +1619,11 @@ int MyResult::refetchTruncated(MYSQL_STMT* stmt, ExceptionSink* xsink) {
             continue;
         }
         unsigned long len = bi[i].mlen;
+        if (len == ULONG_MAX) {
+            bind();
+            xsink->raiseException("DBI:MYSQL:FETCH-ERROR", "column %d value length exceeds maximum buffer size", i);
+            return -1;
+        }
         // a string is terminated after its length: the byte after the buffer that the library is given holds the
         // terminator, which the library never writes over, so that a later value of the whole length is terminated
         // too (the library terminates only a value shorter than the buffer)
@@ -1649,11 +1679,11 @@ QoreValue MyResult::getBoundColumnValue(int i, bool destructive) {
     else if (bindbuf[i].buffer_type == MYSQL_TYPE_STRING) {
         const char* p = (const char *)bindbuf[i].buffer;
         // see if this was originally a decimal/numeric type
-        if (field[i].type == FIELD_TYPE_DECIMAL
+        if (p && (field[i].type == FIELD_TYPE_DECIMAL
 #ifdef FIELD_TYPE_NEWDECIMAL
             || field[i].type == FIELD_TYPE_NEWDECIMAL
 #endif
-            ) {
+            )) {
             switch (conn->getNumeric()) {
                 case OPT_NUM_OPTIMAL: {
                     size_t len = strlen(p);
@@ -1694,7 +1724,9 @@ QoreValue MyResult::getBoundColumnValue(int i, bool destructive) {
 
         // return a binary object for binary values
         if (field[i].charsetnr == 63) {
-            if (destructive) {
+            if (!p || !len) {
+                n = new BinaryNode();
+            } else if (destructive) {
                 n = new BinaryNode((void*)p, len);
                 bindbuf[i].buffer = 0;
             } else {
@@ -1704,17 +1736,22 @@ QoreValue MyResult::getBoundColumnValue(int i, bool destructive) {
             }
         } else {
             //printd(5, "string destr: %d (%ld): '%s'\n", destructive, strlen(p), p);
-            if (destructive) {
+            if (!p || !len) {
+                n = new QoreStringNode(enc);
+            } else if (destructive) {
                 n = new QoreStringNode((char*)p, len, len + 1, enc);
                 bindbuf[i].buffer = 0;
-            } else
-                n = new QoreStringNode(p, enc);
+            } else {
+                n = new QoreStringNode(p, len, enc);
+            }
         }
     } else if (bindbuf[i].buffer_type == MYSQL_TYPE_DATETIME) {
         MYSQL_TIME *t = (MYSQL_TIME*)bindbuf[i].buffer;
         n = qore_mysql_makedt(*conn, t->year, t->month, t->day, t->hour, t->minute, t->second, t->second_part);
     } else if (bindbuf[i].buffer_type == MYSQL_TYPE_BLOB) {
-        if (destructive) {
+        if (!bindbuf[i].buffer || !len) {
+            n = new BinaryNode();
+        } else if (destructive) {
             n = new BinaryNode(bindbuf[i].buffer, len);
             bindbuf[i].buffer = 0;
         } else {
