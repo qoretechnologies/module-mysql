@@ -624,6 +624,12 @@ MYSQL mysql; mysql_init(&mysql);
         if test -n "`grep mysql_real_connect_start ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_REAL_CONNECT_START, 1, [Define if the MariaDB nonblocking connection API is available])
         fi
+        if test -n "`grep mysql_get_socket ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MYSQL_GET_SOCKET, 1, [Define if MariaDB's mysql_get_socket() is available])
+        fi
+        if test -n "`grep 'my_socket fd' ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MYSQL_NET_FD, 1, [Define if MYSQL::net.fd is available])
+        fi
         if test -n "`grep mysql_library_init ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_LIBRARY_INIT, 1, Define if mysql_library_init and mysql_library_end functions are available)
         fi

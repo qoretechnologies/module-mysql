@@ -1506,10 +1506,25 @@ static void qore_mysql_shutdown_socket(MYSQL* db) {
     if (!db) {
         return;
     }
+#ifdef HAVE_MYSQL_GET_SOCKET
     int fd = static_cast<int>(mysql_get_socket(db));
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
     }
+#elif defined(HAVE_MYSQL_NET_FD)
+    // Oracle's libmysqlclient does not provide MariaDB's mysql_get_socket(), but exposes the socket
+    // descriptor in MYSQL::net.fd (declared in <mysql_com.h> for DBI/DBD drivers).
+    if (db->net.vio) {
+        int fd = static_cast<int>(db->net.fd);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+        }
+    }
+#else
+    // Neither mysql_get_socket() nor MYSQL::net.fd is exposed by this client library; cannot force-close
+    // the socket before mysql_free_result()/mysql_stmt_close() drains any remaining unread result.
+    (void)db;
+#endif
 }
 
 int MyResult::bind(MYSQL_STMT *stmt) {

@@ -42,6 +42,13 @@ check_cxx_symbol_exists(mysql_commit mysql.h HAVE_MYSQL_COMMIT)
 check_cxx_symbol_exists(mysql_set_character_set mysql.h HAVE_MYSQL_SET_CHARACTER_SET)
 check_cxx_symbol_exists(mysql_library_init mysql.h HAVE_MYSQL_LIBRARY_INIT)
 check_cxx_symbol_exists(mysql_real_connect_start mysql.h HAVE_MYSQL_REAL_CONNECT_START)
+check_cxx_symbol_exists(mysql_get_socket mysql.h HAVE_MYSQL_GET_SOCKET)
+check_cxx_source_compiles("
+#include <mysql.h>
+int main(void) {
+    MYSQL* db = nullptr;
+    return db && db->net.vio ? static_cast<int>(db->net.fd) : 0;
+}" HAVE_MYSQL_NET_FD)
 check_cxx_symbol_exists(mysql_set_local_infile_handler mysql.h HAVE_MYSQL_SET_LOCAL_INFILE_HANDLER)
 check_cxx_source_compiles("
 #include <mysql.h>
