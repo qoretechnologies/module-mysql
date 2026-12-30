@@ -81,8 +81,9 @@
 
     The client library completes a login with values of the process that it runs in: the password in the
     \c MYSQL_PWD environment variable if the datasource has no password, the name of the system user if it has no user
-    name, and, over a UNIX socket, the system user itself, which the server can read from the socket; and, if the server
-    asks for such a login, the Kerberos ticket of the process or an answer from its terminal.
+    name (an empty password or user counts as none), and, over a UNIX socket, the system user itself, which the server
+    can read from the socket; and, if the server asks for such a login, the Kerberos ticket of the process or an answer
+    from its terminal.
 
     A connection uses none of these values:
     - if the \c no-process-defaults option of the datasource is \c True
