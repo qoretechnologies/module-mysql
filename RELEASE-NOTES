@@ -1,4 +1,10 @@
 -----------
+Version 2.6
+-----------
+
+* errors of refused, failed, and lost MySQL connections emit fixed neutral text (keeping machine-readable error codes and SQLSTATE without client library or server diagnostic text) for restricted callers (qore#10174)
+
+-----------
 Version 2.5
 -----------
 

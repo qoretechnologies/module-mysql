@@ -93,7 +93,8 @@ nothing sub open(hash<auto> config) {
 }
 ", "mysql-host");
         p.setSandboxManager(sm);
-        # the error of the driver shows that the host is refused before its name is resolved
+        # the error of the driver shows that the host is refused before its name is resolved;
+        # a restricted sandbox receives neutral text without the invalid character or byte offset (qore#10174)
         foreach hash<auto> i in (Refused.pairIterator()) {
             *hash<ExceptionInfo> ex;
             try {
@@ -101,7 +102,10 @@ nothing sub open(hash<auto> config) {
             } catch (hash<ExceptionInfo> ex0) {
                 ex = ex0;
             }
-            assertRefused(ex, i.value, i.key);
+            assertEq(HostError, ex.err, i.key);
+            assertEq("the host name of the MySQL connection is not valid", ex.desc, i.key);
+            assertEq(-1, ex.desc.find("db.invalid"), i.key + ": the host is not repeated");
+            assertEq(-1, ex.desc.find(i.value.char), i.key + ": character not disclosed");
         }
     }
 

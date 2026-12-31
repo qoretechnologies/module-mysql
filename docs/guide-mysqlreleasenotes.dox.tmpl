@@ -5,6 +5,11 @@
     @tableofcontents
 
     @section mysql2_5 mysql Driver Version 2.5
+    - added the \c max_response_size datasource option (default \c 0 = no limit) to cap single-query result size and
+      raise \c DBI:MYSQL:RESPONSE-SIZE-ERROR when exceeded (see @ref mysql_response_size,
+      <a href="https://github.com/qoretechnologies/qore/issues/10299">issue 10299</a>)
+    - prepared-statement BLOB and string bind buffers are capped at 64 KiB initially and allocated on demand after
+      checking value length and allocation results
     - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
     - a prepared statement whose bind failed is not executed until it is bound again (see @ref mysql_failed_bind)
 

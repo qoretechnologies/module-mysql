@@ -117,6 +117,7 @@ class MysqlTest inherits QUnit::Test {
         addTestCase("unsigned integer test", \unsignedIntegerTest());
         addTestCase("long values test", \longValuesTest());
         addTestCase("fetchRow() without a current row test", \fetchRowWithoutRowTest());
+        addTestCase("SQLStatement on DatasourcePool test", \sqlStatementPoolTest());
 
         set_return_value(main());
     }
@@ -1220,6 +1221,131 @@ class MysqlTest inherits QUnit::Test {
             # Timezone setting may not be available in all configurations
             if (ex.err != "MYSQL-OPTION-ERROR")
                 rethrow;
+        }
+    }
+
+    #! Ported from sql-stmt.q (qoretechnologies/qore#543)
+    sqlStatementPoolTest() {
+        DatasourcePool dsp(connstr);
+        string tbl = "sql_stmt_pool_test_543";
+
+        {
+            SQLStatement drop_stmt(dsp);
+            on_exit drop_stmt.commit();
+            drop_stmt.prepare("drop table if exists " + tbl);
+            drop_stmt.exec();
+            drop_stmt.prepare("create table " + tbl + " (ts timestamp, dt datetime, d date, r mediumblob)");
+            drop_stmt.exec();
+        }
+
+        on_exit {
+            try {
+                SQLStatement cleanup_stmt(dsp);
+                on_exit cleanup_stmt.commit();
+                cleanup_stmt.prepare("drop table if exists " + tbl);
+                cleanup_stmt.exec();
+            } catch () {
+            }
+        }
+
+        # 1) SQLStatement on DatasourcePool: round trips of timestamp, datetime, date, and mediumblob
+        SQLStatement insert_stmt(dsp);
+        insert_stmt.prepare("insert into " + tbl + " values (%v, %v, %v, %v)");
+
+        binary bin = binary("hello");
+        date base_dt = 2026-06-15T12:34:56;
+        for (int i = 0; i < 4; ++i) {
+            date row_dt = base_dt + seconds(i);
+            insert_stmt.bind(row_dt, row_dt, row_dt, bin);
+            insert_stmt.beginTransaction();
+            on_success insert_stmt.commit();
+            on_error insert_stmt.rollback();
+            insert_stmt.exec();
+            assertEq(1, insert_stmt.affectedRows(), sprintf("affected rows after insert %d", i));
+        }
+
+        SQLStatement select_stmt(dsp);
+        select_stmt.prepare("select * from " + tbl + " order by ts");
+
+        {
+            on_exit select_stmt.commit();
+            select_stmt.exec();
+            int rows = 0;
+            while (select_stmt.next()) {
+                hash<auto> rv = select_stmt.fetchRow();
+                assertEq(base_dt + seconds(rows), rv.ts, sprintf("timestamp round-trip row %d", rows));
+                assertEq(base_dt + seconds(rows), rv.dt, sprintf("datetime round-trip row %d", rows));
+                assertEq(2026, get_years(rv.d), sprintf("date year row %d", rows));
+                assertEq(6, get_months(rv.d), sprintf("date month row %d", rows));
+                assertEq(15, get_days(rv.d), sprintf("date day row %d", rows));
+                assertEq(bin, rv.r, sprintf("mediumblob round-trip row %d", rows));
+                ++rows;
+            }
+            assertEq(4, rows, "next() and fetchRow() read 4 rows");
+            select_stmt.close();
+
+            # 2) fetchRows(-1) and fetchColumns(-1), including re-running without close()
+            select_stmt.exec();
+            list<auto> fetched_rows = select_stmt.fetchRows(-1);
+            assertEq(4, fetched_rows.size(), "fetchRows(-1) returns all 4 rows");
+            select_stmt.close();
+
+            select_stmt.exec();
+            hash<auto> cols1 = select_stmt.fetchColumns(-1);
+            assertEq(4, cols1.size(), "fetchColumns(-1) returns 4 columns");
+            assertEq(4, cols1.ts.size(), "fetchColumns(-1) ts has 4 rows");
+
+            # Run the statement again without calling close()
+            select_stmt.exec();
+            hash<auto> cols2 = select_stmt.fetchColumns(-1);
+            assertEq(4, cols2.size(), "fetchColumns(-1) without close() returns 4 columns");
+            assertEq(4, cols2.r.size(), "fetchColumns(-1) without close() r has 4 rows");
+            assertEq(bin, cols2.r[0], "mediumblob preserved in fetchColumns(-1)");
+        }
+
+        # 3) select ... into :placeholder with getOutput()
+        {
+            SQLStatement select_into_stmt(dsp);
+            on_exit select_into_stmt.commit();
+            select_into_stmt.prepare("select current_timestamp into :ts");
+            hash<auto> out1 = select_into_stmt.getOutput();
+            assertEq(1, out1.size(), "first getOutput() returns 1 placeholder");
+            assertTrue(exists out1.ts, "first getOutput() populates :ts");
+            select_into_stmt.close();
+
+            hash<auto> out2 = select_into_stmt.getOutput();
+            assertEq(1, out2.size(), "second getOutput() after close() returns 1 placeholder");
+            assertTrue(exists out2.ts, "second getOutput() populates :ts");
+        }
+
+        # 4) fetching after a failed statement
+        {
+            SQLStatement err_stmt(dsp);
+            err_stmt.prepare("select * from nonexistent_table_sql_stmt_543");
+            err_stmt.beginTransaction();
+            assertThrows("DBI:MYSQL:STATEMENT-ERROR", \err_stmt.exec());
+            assertThrows("DBI:MYSQL:STATEMENT-ERROR", sub () {
+                on_success err_stmt.commit();
+                on_error err_stmt.rollback();
+                err_stmt.fetchColumns(-1);
+            });
+        }
+
+        # 5) affectedRows() of a delete, then a select returning an empty list
+        {
+            SQLStatement delete_stmt(dsp);
+            delete_stmt.prepare("delete from " + tbl);
+            delete_stmt.beginTransaction();
+            on_success delete_stmt.commit();
+            on_error delete_stmt.rollback();
+            delete_stmt.exec();
+            assertEq(4, delete_stmt.affectedRows(), "affectedRows() after delete is 4");
+            delete_stmt.close();
+        }
+        {
+            on_exit select_stmt.commit();
+            select_stmt.exec();
+            assertEq((), select_stmt.fetchRows(), "select after delete returns empty list");
         }
     }
 }
