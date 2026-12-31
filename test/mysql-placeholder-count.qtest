@@ -1,9 +1,9 @@
 #!/usr/bin/env qore
 # Copyright (C) 2026 Qore Technologies, s.r.o.
 #
-# a statement is refused if the number of its values isn't the number of its placeholders:
-# - MySQL's own placeholders ("?") have no value from Qore; with or without %v they are refused before anything is
-#   bound, by Datasource::exec() and select(), SQLStatement::prepare() and prepareRaw() with bind()
+# SQL with MySQL's own placeholders ("?") is refused; values are given with %v:
+# - with or without %v, "?" is refused before anything is bound, by Datasource::exec() and select(),
+#   SQLStatement::prepare() and prepareRaw() with bind()
 # - a "?" inside quoted text or a comment is no placeholder, nor is a %v there
 #
 # needs QORE_DB_CONNSTR_MYSQL
@@ -14,7 +14,7 @@
 
 class MysqlPlaceholderCountTest inherits QUnit::Test {
     private {
-        const CountError = "isn't the number of its placeholders";
+        const CountError = "values are given with %v only";
     }
 
     constructor() : QUnit::Test("MySQL placeholder count", "1.0", \ARGV) {
@@ -36,7 +36,7 @@ class MysqlPlaceholderCountTest inherits QUnit::Test {
     private mixedTest() {
         Datasource ds = openDb();
         on_exit ds.rollback();
-        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders, but 1 value is bound",
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders and 1 %v marker",
             \ds.select(), ("select ? as a, %v as b", 1));
         assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \ds.selectRow(), ("select %v as a, ? as b", 1));
         assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \ds.exec(), ("select ? as a, %v as b, ? as c", 1));
@@ -55,7 +55,7 @@ class MysqlPlaceholderCountTest inherits QUnit::Test {
     private ownOnlyTest() {
         Datasource ds = openDb();
         on_exit ds.rollback();
-        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 1 placeholder, but 0 values are bound",
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 1 placeholder and 0 %v markers",
             \ds.select(), ("select ? as a",));
         SQLStatement stmt(ds);
         on_exit stmt.close();
@@ -63,7 +63,7 @@ class MysqlPlaceholderCountTest inherits QUnit::Test {
         assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \stmt.bind(), (1,));
         stmt.close();
         stmt.prepare("select ? as a, ? as b");
-        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders, but 0 values are bound", \stmt.exec());
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders and 0 %v markers", \stmt.exec());
         stmt.close();
         assertEq({"a": 4}, ds.selectRow("select %v as a", 4));
     }
@@ -74,6 +74,9 @@ class MysqlPlaceholderCountTest inherits QUnit::Test {
         assertEq({"a": "why?", "b": 5}, ds.selectRow("select 'why?' as a, %v as b", 5));
         assertEq({"a": "%v?", "b": 6}, ds.selectRow("select '%v?' as a, %v as b", 6));
         assertEq({"b": 7}, ds.selectRow("select /* ? %v */ %v as b -- ? %v\n", 7));
+        # a quote escaped with a backslash: the server reads the text 'it\'s ?', with no placeholder
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 0 placeholders and 1 %v marker", \ds.selectRow(),
+            ("select 'it\\'s %v' as a", 1));
         SQLStatement stmt(ds);
         on_exit stmt.close();
         stmt.prepareRaw("select 'is it?' as a");

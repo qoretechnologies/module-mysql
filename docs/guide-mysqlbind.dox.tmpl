@@ -79,10 +79,9 @@ date now = db.selectRow("select current_timestamp into :time").time;
 
     @section mysql_placeholder_count The Number of Placeholders
 
-    A statement is refused if the number of its values isn't the number of its placeholders: MySQL's own placeholders
-    (\c ?) have no value from Qore, so SQL with a \c ? outside of quoted text and comments raises a
-    \c DBI:MYSQL:BIND-ERROR exception before any value is bound, with \c \%v values or without them; values are given
-    with \c \%v only.
+    SQL with MySQL's own placeholders (\c ?) is refused; values are given with \c \%v: a \c ? outside of quoted text
+    and comments raises a \c DBI:MYSQL:BIND-ERROR exception before any value is bound, with \c \%v values or without
+    them.
 
     @section mysql_new_connection Prepared Statements on a New Connection
 

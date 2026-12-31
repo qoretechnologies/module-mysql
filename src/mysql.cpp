@@ -2024,14 +2024,11 @@ int QoreMysqlBindGroup::prepareAgain(ExceptionSink* xsink) {
 }
 
 int QoreMysqlBindGroup::bindArgs(ExceptionSink* xsink) {
-    // the client library reads one bind for each placeholder that the server counted in the statement, also for
-    // MySQL's own placeholders ("?"), which have no value here: a statement is refused if the number of its values
-    // isn't the number of its placeholders, before anything is bound
+    // the number of %v must be the number of placeholders that the server counted; checked before anything is bound
     unsigned long param_count = mysql_stmt_param_count(stmt);
     if (param_count != static_cast<unsigned long>(len)) {
-        xsink->raiseException("DBI:MYSQL:BIND-ERROR", "the SQL has %lu placeholder%s, but %d value%s bound; a "
-            "statement is refused if the number of its values isn't the number of its placeholders", param_count,
-            param_count == 1 ? "" : "s", len, len == 1 ? " is" : "s are");
+        xsink->raiseException("DBI:MYSQL:BIND-ERROR", "the SQL has %lu placeholder%s and %d %%v marker%s: values are "
+            "given with %%v only", param_count, param_count == 1 ? "" : "s", len, len == 1 ? "" : "s");
         return -1;
     }
     if (!len)

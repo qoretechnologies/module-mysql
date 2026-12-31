@@ -14,7 +14,7 @@
       machine-readable error codes and SQLSTATE and without diagnostic text of the client library or the server
       (<a href="https://github.com/qoretechnologies/qore/issues/10174">issue 10174</a>)
     - a prepared statement whose bind failed is not executed until it is bound again (see @ref mysql_failed_bind)
-    - a statement is refused if the number of its values isn't the number of its placeholders (see
+    - SQL with MySQL's own placeholders (\c ?) is refused; values are given with \c \%v (see
       @ref mysql_placeholder_count)
     - the other prepared statements of a datasource whose connection the driver made again are prepared again on the
       new connection, with the values bound to them, when they are bound or executed next (see
