@@ -4,14 +4,19 @@
 
     @tableofcontents
 
-    @section mysql2_5 mysql Driver Version 2.5
+    @section mysql2_6 mysql Driver Version 2.6
     - added the \c max_response_size datasource option (default \c 0 = no limit) to cap single-query result size and
       raise \c DBI:MYSQL:RESPONSE-SIZE-ERROR when exceeded (see @ref mysql_response_size,
       <a href="https://github.com/qoretechnologies/qore/issues/10299">issue 10299</a>)
     - prepared-statement BLOB and string bind buffers are capped at 64 KiB initially and allocated on demand after
       checking value length and allocation results
-    - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
+    - errors of refused, failed, and lost MySQL connections give restricted callers fixed neutral text, with the
+      machine-readable error codes and SQLSTATE and without diagnostic text of the client library or the server
+      (<a href="https://github.com/qoretechnologies/qore/issues/10174">issue 10174</a>)
     - a prepared statement whose bind failed is not executed until it is bound again (see @ref mysql_failed_bind)
+
+    @section mysql2_5 mysql Driver Version 2.5
+    - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)
 
     @section mysql2_4 mysql Driver Version 2.4
     - added the \c no-process-defaults option: the login uses only the user name and password of the datasource, and no
