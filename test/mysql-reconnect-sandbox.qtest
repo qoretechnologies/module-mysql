@@ -51,6 +51,9 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         addTestCase("a connection lost in a transaction", \testTransaction());
         addTestCase("a connection lost before an execute or a commit", \testExecuteCommit());
         addTestCase("a statement with an error on the new connection", \testStatementError());
+        addTestCase("a prepared statement of a lost connection", \testOtherStatement());
+        addTestCase("values of every kind bound again on the new connection", \testOtherStatementTypes());
+        addTestCase("a prepared statement of a lost transaction", \testLostTransactionStatement());
         set_return_value(main());
     }
 
@@ -299,6 +302,148 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
                 assertNeq(id, new_id, label);
             }
         }
+    }
+
+    #! a statement prepared and bound on a connection that is lost is prepared and bound again on the new connection
+    #! that another call made
+    testOtherStatement() {
+        string table = createTable();
+        on_exit ctl.exec("drop table " + table);
+        Datasource ds(getConfig());
+        ds.setAutoCommit(True);
+        ds.open();
+        on_exit ds.close();
+
+        # executed with the value bound to it
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("insert into " + table + " values (%v)");
+            stmt.bind(1);
+            int id = drop(ds);
+            assertNeq(id, MysqlReconnectSandboxTest::connId(ds), "another call connects again");
+            stmt.exec();
+            ds.commit();
+        }
+        assertEq((1,), getValues(table));
+
+        # bound again after the connection was made again
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("insert into " + table + " values (%v)");
+            stmt.bind(2);
+            drop(ds);
+            MysqlReconnectSandboxTest::connId(ds);
+            stmt.bind(3);
+            stmt.exec();
+            ds.commit();
+        }
+        assertEq((1, 3), getValues(table));
+
+        # a select gives its rows on the new connection
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("select id from " + table + " where id = %v");
+            stmt.bind(3);
+            drop(ds);
+            MysqlReconnectSandboxTest::connId(ds);
+            stmt.exec();
+            assertTrue(stmt.next(), "a row");
+            assertEq({"id": 3}, stmt.fetchRow());
+            stmt.close();
+            ds.commit();
+        }
+    }
+
+    #! a statement whose values are converted when they are bound (a number, a string in another encoding) or are
+    #! of another kind is executed on the new connection with each of its values
+    testOtherStatementTypes() {
+        string table = "qore_reconnect_" + get_random_bytes(8).toHex();
+        ctl.exec("create table " + table + " (id int, n decimal(10,2), s varchar(20), d datetime, b varbinary(10), "
+            "x int) engine=innodb character set utf8mb4");
+        on_exit ctl.exec("drop table " + table);
+        Datasource ds(getConfig());
+        ds.setAutoCommit(True);
+        ds.open();
+        on_exit ds.close();
+
+        string latin1 = convert_encoding("äöü", "ISO-8859-1");
+        assertEq("ISO-8859-1", latin1.encoding());
+        assertNeq("ISO-8859-1", ds.getOSCharset(), "the string is converted when it is bound");
+        date d = 2026-12-31T11:30:15;
+        binary b = <0102feff>;
+        {
+            SQLStatement stmt(ds);
+            on_exit stmt.close();
+            stmt.prepare("insert into " + table + " values (%v, %v, %v, %v, %v, %v)");
+            stmt.bind(1, 12.34n, latin1, d, b, NULL);
+            int id = drop(ds);
+            assertNeq(id, MysqlReconnectSandboxTest::connId(ds), "another call connects again");
+            stmt.exec();
+            # the same values once more on the same connection
+            stmt.exec();
+            ds.commit();
+        }
+        list<hash<auto>> rows = ctl.selectRows("select * from " + table);
+        assertEq(2, rows.size());
+        foreach hash<auto> row in (rows) {
+            assertEq(1, row.id);
+            assertEq(12.34n, row.n);
+            assertEq("äöü", row.s);
+            assertEq(d, row.d);
+            assertEq(b, row.b);
+            assertEq(NULL, row.x);
+        }
+    }
+
+    #! a statement that the driver prepared in a transaction whose connection was lost does not run outside of it on
+    #! the new connection; after the rollback it runs
+    testLostTransactionStatement() {
+        string table = createTable();
+        on_exit ctl.exec("drop table " + table);
+        Datasource ds = openPlain();
+        on_exit {
+            ds.rollback();
+            ds.close();
+        }
+        SQLStatement a(ds);
+        on_exit a.close();
+        a.prepare("insert into " + table + " values (1)");
+        a.exec();
+        # executed once, so that the driver has prepared it on the connection that is lost
+        SQLStatement b(ds);
+        on_exit b.close();
+        b.prepare("insert into " + table + " values (2)");
+        b.exec();
+        drop(ds);
+
+        # the call that finds the connection lost reports the transaction
+        hash<ExceptionInfo> ex;
+        try {
+            ds.exec("insert into " + table + " values (3)");
+        } catch (hash<ExceptionInfo> ex0) {
+            ex = ex0;
+        }
+        assertEq("DBI:MYSQL:CONNECTION-ERROR", ex.err);
+
+        # the statement prepared in the transaction is not executed on the new connection
+        remove ex;
+        try {
+            b.exec();
+        } catch (hash<ExceptionInfo> ex0) {
+            ex = ex0;
+        }
+        assertEq("DBI:MYSQL:CONNECTION-ERROR", ex.err);
+        assertTrue(ex.arg.transaction_lost, sprintf("%y", ex.arg));
+        assertEq((), getValues(table));
+
+        ds.rollback();
+        assertEq((), getValues(table));
+        b.exec();
+        ds.commit();
+        assertEq((2,), getValues(table));
     }
 
     #! creates a table with one int column and returns its name

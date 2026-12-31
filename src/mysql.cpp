@@ -1449,6 +1449,8 @@ static int qore_mysql_rollback(Datasource* ds, ExceptionSink* xsink) {
 #ifdef HAVE_MYSQL_COMMIT
     check_init();
     QoreMysqlConnection *d_mysql =(QoreMysqlConnection *)ds->getPrivateData();
+    // a lost transaction ends with the rollback, also when the rollback fails
+    d_mysql->transaction_lost = false;
 
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
     if (d_mysql->bulk_load && d_mysql->bulkLoadEnd(false, xsink)) {
@@ -1974,7 +1976,37 @@ int QoreMysqlBindGroup::prepare(bool unsupported_ok, ExceptionSink* xsink) {
       return -1;
    }
 
+   prepared_connection = mydata->connection_number;
    return 0;
+}
+
+int QoreMysqlBindGroup::prepareAgain(ExceptionSink* xsink) {
+    if (qore_check_cancel(xsink)) {
+        return -1;
+    }
+    // a statement of a lost transaction does not run on the new connection outside of the transaction
+    if (mydata->checkTransactionLost(xsink)) {
+        return -1;
+    }
+    MYSQL_STMT* new_stmt = mydata->stmt_init(xsink);
+    if (!new_stmt) {
+        return -1;
+    }
+    if (mysql_stmt_prepare(new_stmt, str->c_str(), str->strlen())) {
+        MysqlDiagnostic(*ds, new_stmt).raiseNumbered(xsink, "DBI:MYSQL:STATEMENT-ERROR");
+        mysql_stmt_close(new_stmt);
+        return -1;
+    }
+    mysql_stmt_close(stmt);
+    stmt = new_stmt;
+    prepared_connection = mydata->connection_number;
+
+    if (bindArgs(xsink)) {
+        // the statement is not executed until it is bound again
+        bind_failed = true;
+        return -1;
+    }
+    return 0;
 }
 
 int QoreMysqlBindGroup::bindArgs(ExceptionSink* xsink) {
@@ -2031,7 +2063,12 @@ int QoreMysqlBindGroup::rebindArgs(const QoreListNode* args, ExceptionSink* xsin
             return -1;
     }
 
-    if (bindArgs(xsink)) {
+    // a statement prepared on another connection is prepared again on this one, which binds the values
+    if (prepared_connection != mydata->connection_number) {
+        if (prepareAgain(xsink)) {
+            return -1;
+        }
+    } else if (bindArgs(xsink)) {
         return -1;
     }
     bind_failed = false;
@@ -2315,6 +2352,11 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
     if (mydata->aborted) {
         xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR",
             "connection to MySQL database server was closed");
+        return -1;
+    }
+
+    // a statement prepared on another connection is prepared and bound again on this one
+    if (prepared_connection != mydata->connection_number && prepareAgain(xsink)) {
         return -1;
     }
 
@@ -2682,6 +2724,12 @@ QoreHashNode* QoreMysqlBindGroup::selectRow(ExceptionSink* xsink) {
 
 int QoreMysqlBindNode::bindValue(const QoreMysqlConnection& conn, MYSQL_BIND* buf, ExceptionSink* xsink) {
     //printd(5, "QoreMysqlBindNode::bindValue() type=%s\n", data.value.getTypeName());
+    // a value can be bound more than once (a statement prepared again binds the same values): the string of an
+    // earlier bind is released, as the new bind replaces it
+    if (data.tstr) {
+        data.tstr->deref();
+        data.tstr = nullptr;
+    }
 
     // bind a NULL value
     if (data.value.isNullOrNothing()) {

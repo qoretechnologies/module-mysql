@@ -813,6 +813,17 @@ public:
     int64 max_response_size = 0;
     //! true when a statement close aborted the socket because an unread rest exceeded the drain cap (qore#10299)
     bool aborted = false;
+    //! the number of the connection to the server: it changes when the driver connects again
+    /** a statement prepared on another connection has a statement handle that the client library detached when it
+        closed that connection; it is prepared again before it is executed
+    */
+    unsigned connection_number = 0;
+    //! true when the connection was lost in a transaction and made again: the transaction is lost
+    /** cleared when the transaction ends (rollback() or commit()); a statement prepared in the lost transaction is
+        not prepared again on the new connection while it is set, so that no part of the transaction runs outside of
+        it
+    */
+    bool transaction_lost = false;
     //! the login uses no value of the process; applies when opening or reconnecting
     bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -856,6 +867,7 @@ public:
             }
             xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
                 "connection to MySQL database server lost while in a transaction; transaction has been lost");
+            transaction_lost = true;
         }
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
@@ -883,6 +895,7 @@ public:
         printd(5, "mysql datasource %p reconnected after its connection was lost\n", ds);
         mysql_close(db);
         db = new_db;
+        ++connection_number;
         aborted = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
         installLocalInfileHandler();
@@ -927,6 +940,7 @@ public:
         }
         mysql_close(db);
         db = new_db;
+        ++connection_number;
         aborted = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
         installLocalInfileHandler();
@@ -940,6 +954,21 @@ public:
 
     DLLLOCAL int rollback() {
         return mysql_rollback(db);
+    }
+
+    //! raises DBI:MYSQL:CONNECTION-ERROR with transaction_lost = True if the transaction was lost
+    /** @return 0 if the transaction was not lost, -1 if an exception was raised
+    */
+    DLLLOCAL int checkTransactionLost(ExceptionSink* xsink) const {
+        if (!transaction_lost) {
+            return 0;
+        }
+        ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+        arg->setKeyValue("transaction_lost", true, xsink);
+        xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
+            "the connection to the MySQL database server was lost in the transaction, which has been lost; no "
+            "statement is executed until the transaction is rolled back");
+        return -1;
     }
 
     DLLLOCAL int q_errno() {
@@ -1087,6 +1116,8 @@ protected:
     QoreMysqlBindNode *head, *tail;
     QoreString *str;
     MYSQL_STMT *stmt;
+    //! the number of the connection that the statement was prepared on (QoreMysqlConnection::connection_number)
+    unsigned prepared_connection = 0;
     bool hasOutput;
     MYSQL_BIND *bind;
     //! true while the last bind failed: the statement is not executed until a whole bind succeeds
@@ -1101,6 +1132,14 @@ protected:
 
     // returns -1 = error, 0 = OK, 1 = server doesn't support prepared statements
     DLLLOCAL int prepare(bool unsupported_ok, ExceptionSink* xsink);
+
+    //! prepares and binds the statement again on the connection, which is not the one it was prepared on
+    /** does not connect again: an error is raised, the statement keeps its handle, and the next execution prepares
+        it again
+
+        @return 0 for OK, -1 if an exception was raised
+    */
+    DLLLOCAL int prepareAgain(ExceptionSink* xsink);
 
     // returns -1 = error, 0 = OK
     DLLLOCAL int rebindArgs(const QoreListNode* args, ExceptionSink* xsink);
