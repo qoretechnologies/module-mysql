@@ -54,6 +54,7 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         addTestCase("a prepared statement of a lost connection", \testOtherStatement());
         addTestCase("values of every kind bound again on the new connection", \testOtherStatementTypes());
         addTestCase("a prepared statement of a lost transaction", \testLostTransactionStatement());
+        addTestCase("a lost transaction refuses every statement and its commit", \testLostTransactionRefused());
         set_return_value(main());
     }
 
@@ -444,6 +445,87 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
         b.exec();
         ds.commit();
         assertEq((2,), getValues(table));
+    }
+
+    #! returns the error of the code, which must raise one whose argument has transaction_lost set
+    hash<ExceptionInfo> lostError(string what, code c) {
+        try {
+            c();
+        } catch (hash<ExceptionInfo> ex) {
+            assertTrue(ex.arg.transaction_lost, sprintf("%s: %s: %y", what, ex.err, ex.arg));
+            return ex;
+        }
+        assertTrue(False, what + ": no error");
+        return <ExceptionInfo>{};
+    }
+
+    #! after the loss of a transaction, no statement of any kind runs and the commit is refused, until a rollback or
+    #! the refused commit ends the transaction
+    testLostTransactionRefused() {
+        string table = createTable();
+        on_exit ctl.exec("drop table " + table);
+        list<string> ends = ("commit", "rollback");
+        # the values committed before
+        list<int> committed = ();
+        foreach string end in (ends) {
+            Datasource ds = openPlain();
+            on_exit {
+                ds.rollback();
+                ds.close();
+            }
+            ds.exec("insert into " + table + " values (1)");
+            # prepared, but not prepared by the driver before it is executed
+            SQLStatement lazy(ds);
+            on_exit lazy.close();
+            lazy.prepare("insert into " + table + " values (%v)");
+            drop(ds);
+
+            # the call that finds the connection lost reports it
+            hash<ExceptionInfo> ex;
+            try {
+                ds.exec("insert into " + table + " values (2)");
+            } catch (hash<ExceptionInfo> ex0) {
+                ex = ex0;
+            }
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", ex.err, end);
+
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": exec", sub () {
+                ds.exec("insert into " + table + " values (3)");
+            }).err);
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": exec with a value", sub () {
+                ds.exec("insert into " + table + " values (%v)", 3);
+            }).err);
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": execRaw", sub () {
+                ds.execRaw("insert into " + table + " values (3)");
+            }).err);
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": select", sub () {
+                ds.select("select 1 as a");
+            }).err);
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": selectRow", sub () {
+                ds.selectRow("select %v as a", 1);
+            }).err);
+            assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": a statement", sub () {
+                lazy.bind(3);
+                lazy.exec();
+            }).err);
+            assertEq(committed, getValues(table), end);
+
+            if (end == "commit") {
+                assertEq("DBI:MYSQL:COMMIT-ERROR", lostError(end + ": commit", sub () { ds.commit(); }).err);
+            } else {
+                ds.rollback();
+            }
+            assertEq(committed, getValues(table), end);
+
+            # the transaction has ended: a new one works and is committed
+            ds.exec("insert into " + table + " values (%v)", end == "commit" ? 4 : 5);
+            lazy.bind(end == "commit" ? 6 : 7);
+            lazy.exec();
+            ds.commit();
+            committed += end == "commit" ? (4, 6) : (5, 7);
+            assertEq(sort(committed), getValues(table), end);
+        }
+        assertEq((4, 5, 6, 7), getValues(table));
     }
 
     #! creates a table with one int column and returns its name

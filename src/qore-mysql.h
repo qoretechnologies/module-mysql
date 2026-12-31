@@ -819,9 +819,9 @@ public:
     */
     unsigned connection_number = 0;
     //! true when the connection was lost in a transaction and made again: the transaction is lost
-    /** cleared when the transaction ends (rollback() or commit()); a statement prepared in the lost transaction is
-        not prepared again on the new connection while it is set, so that no part of the transaction runs outside of
-        it
+    /** cleared when the transaction ends (a rollback, or a commit, which is refused); while it is set, no statement
+        is executed and no row is loaded, and a statement prepared in the lost transaction is not prepared again on
+        the new connection, so that no part of the transaction runs outside of it
     */
     bool transaction_lost = false;
     //! the login uses no value of the process; applies when opening or reconnecting
@@ -915,13 +915,15 @@ public:
         if (!aborted) {
             return 0;
         }
-        if (wasInTransaction(ds)) {
+        // a transaction in progress is lost; the connection is made again, and the transaction stays lost until it is
+        // rolled back, as after reconnect()
+        const bool in_transaction = wasInTransaction(ds);
+        if (in_transaction) {
             ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
             arg->setKeyValue("transaction_lost", true, xsink);
             xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
                 "connection to MySQL database server lost while in a transaction; transaction has been lost");
-            ds->connectionAborted();
-            return -1;
+            transaction_lost = true;
         }
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
         if (qore_dbi_check_reconnect(ds, xsink)) {
@@ -945,7 +947,7 @@ public:
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
         installLocalInfileHandler();
 #endif
-        return 0;
+        return in_transaction ? -1 : 0;
     }
 
     DLLLOCAL int commit() {

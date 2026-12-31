@@ -1433,6 +1433,18 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
         return -1;
     }
 
+    // the commit of a lost transaction is refused, as only a part of it would be committed; the refused commit
+    // ends the transaction, as the commit of the core does
+    if (d_mysql->transaction_lost) {
+        d_mysql->transaction_lost = false;
+        ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+        arg->setKeyValue("transaction_lost", true, xsink);
+        xsink->raiseExceptionArg("DBI:MYSQL:COMMIT-ERROR", arg.release(),
+            "the connection to the MySQL database server was lost in the transaction, which has been lost; nothing "
+            "is committed");
+        return -1;
+    }
+
     // calls mysql_commit() on the connection
     if (d_mysql->commit()) {
         mysql_raise_execution_error(MysqlDiagnostic(*ds, d_mysql->db), xsink, "DBI:MYSQL:COMMIT-ERROR", "COMMIT", 0);
@@ -2352,6 +2364,11 @@ int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
     if (mydata->aborted) {
         xsink->raiseException("DBI:MYSQL:CONNECTION-ERROR",
             "connection to MySQL database server was closed");
+        return -1;
+    }
+
+    // no statement runs on the new connection outside of a lost transaction
+    if (mydata->checkTransactionLost(xsink)) {
         return -1;
     }
 
@@ -3485,7 +3502,9 @@ static QoreValue qore_mysql_do_sql(const QoreMysqlConnection& conn, const QoreSt
     if (!tqstr)
         return QoreValue();
 
-    if (const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
+    // no statement runs on the new connection outside of a lost transaction
+    if (conn.checkTransactionLost(xsink)
+        || const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
         return QoreValue();
     }
 
@@ -3524,7 +3543,9 @@ static QoreHashNode* qore_mysql_do_select_row(const QoreMysqlConnection& conn, c
     if (!tqstr)
         return 0;
 
-    if (const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
+    // no statement runs on the new connection outside of a lost transaction
+    if (conn.checkTransactionLost(xsink)
+        || const_cast<QoreMysqlConnection&>(conn).reconnectIfAborted(&conn.ds, xsink)) {
         return 0;
     }
 

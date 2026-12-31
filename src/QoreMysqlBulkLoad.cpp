@@ -716,6 +716,10 @@ void QoreMysqlConnection::installLocalInfileHandler() {
 
 int QoreMysqlConnection::bulkLoadBegin(const QoreString* table, const QoreListNode* columns,
         const QoreHashNode* options, ExceptionSink* xsink) {
+    // no row is loaded on the new connection outside of a lost transaction
+    if (checkTransactionLost(xsink)) {
+        return -1;
+    }
     if (bulk_load) {
         xsink->raiseException("DBI:MYSQL:BULK-LOAD-ERROR", "a native MySQL bulk load is already active");
         return -1;

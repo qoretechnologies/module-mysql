@@ -86,7 +86,7 @@ date now = db.selectRow("select current_timestamp into :time").time;
 
     When the connection was lost in a transaction, the transaction is lost: a statement prepared in it is not prepared
     again on the new connection, and executing or binding it raises a \c DBI:MYSQL:CONNECTION-ERROR exception whose
-    argument has \c transaction_lost set to \c True, until the transaction is rolled back.  A value is
+    argument has \c transaction_lost set to \c True, until the transaction ends (see @ref mysql_lost_transaction).  A value is
     bound again with each new preparation, and each of its conversions (a string in another encoding, a number) is
     released with the bind that replaces it.
 */
