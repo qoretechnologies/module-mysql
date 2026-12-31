@@ -385,6 +385,24 @@ public:
     }
 
     DLLLOCAL int bindValue(const QoreMysqlConnection& conn, MYSQL_BIND *buf, ExceptionSink* xsink);
+
+    //! returns true if a value of this type can be bound
+    DLLLOCAL static bool canBind(const QoreValue& v) {
+        switch (v.getType()) {
+            case NT_NOTHING:
+            case NT_NULL:
+            case NT_STRING:
+            case NT_DATE:
+            case NT_BINARY:
+            case NT_BOOLEAN:
+            case NT_INT:
+            case NT_FLOAT:
+            case NT_NUMBER:
+                return true;
+            default:
+                return false;
+        }
+    }
 };
 
 DLLLOCAL MYSQL* qore_mysql_init(Datasource *ds, ExceptionSink* xsink);
@@ -777,6 +795,10 @@ protected:
     MYSQL_STMT *stmt;
     bool hasOutput;
     MYSQL_BIND *bind;
+    //! true while the last bind failed: the statement is not executed until a whole bind succeeds
+    /** set while the last bind has not succeeded; the statement is not executed until it is bound again
+    */
+    bool bind_failed = false;
     Datasource *ds;
     QoreMysqlConnection* mydata;
     int len;

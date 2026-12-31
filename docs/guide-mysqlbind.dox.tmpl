@@ -68,4 +68,12 @@ date now = db.selectRow("select current_timestamp into :time").time;
     |<tt>Type::Int</tt>|<tt>MYSQL_TYPE_LONGLONG</tt>|direct mapping of data
     |<tt>Type::Float</tt>|<tt>MYSQL_TYPE_DOUBLE</tt>|direct mapping of data
     |<tt>Type::Number</tt>|<tt>MYSQL_TYPE_STRING</tt>|direct conversion to a string (this is the only input type MySQL provides for numeric/decimal values)
+
+    @section mysql_failed_bind A Failed Bind
+
+    If binding the values of a prepared statement fails (ex: with \c SQLStatement::bind() given a value of a type that
+    cannot be bound, or a string that cannot be converted to the character encoding of the connection), the statement
+    is not executed until it is bound again: executing it raises a \c DBI:MYSQL:BIND-ERROR exception, as the failed
+    bind can have replaced some of its values.  A value of a type that cannot be bound is found before any value is
+    replaced.
 */

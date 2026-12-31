@@ -1798,6 +1798,8 @@ int QoreMysqlBindGroup::bindArgs(ExceptionSink* xsink) {
     int pos = 0;
     while (w) {
         printd(5, "MBG::MBG() binding value at position %d (%s)\n", pos, w->data.value.getTypeName());
+        // nothing of the bind before is kept (ex: a length or a NULL mark)
+        memset(&bind[pos], 0, sizeof(MYSQL_BIND));
         if (w->bindValue(*mydata, &bind[pos], xsink))
             return -1;
         pos++;
@@ -1814,16 +1816,31 @@ int QoreMysqlBindGroup::bindArgs(ExceptionSink* xsink) {
 }
 
 int QoreMysqlBindGroup::rebindArgs(const QoreListNode* args, ExceptionSink* xsink) {
-    QoreMysqlBindNode* w = head;
+    // the statement is not executed until this bind succeeds
+    bind_failed = true;
+
+    // all values are checked before any value of the bind before is released
     unsigned pos = 0;
-    while (w) {
-        if (w->rebind(args->retrieveEntry(pos), xsink))
+    for (QoreMysqlBindNode* w = head; w; w = w->next, ++pos) {
+        QoreValue v = args->retrieveEntry(pos);
+        if (!QoreMysqlBindNode::canBind(v)) {
+            xsink->raiseException("DBI-EXEC-EXCEPTION", "type '%s' is not supported for SQL binding",
+                v.getTypeName());
             return -1;
-        w = w->next;
-        ++pos;
+        }
     }
 
-    return bindArgs(xsink);
+    pos = 0;
+    for (QoreMysqlBindNode* w = head; w; w = w->next, ++pos) {
+        if (w->rebind(args->retrieveEntry(pos), xsink))
+            return -1;
+    }
+
+    if (bindArgs(xsink)) {
+        return -1;
+    }
+    bind_failed = false;
+    return 0;
 }
 
 int QoreMysqlBindGroup::prepareAndBind(const QoreString* ostr, const QoreListNode* args, ExceptionSink* xsink) {
@@ -2088,6 +2105,11 @@ int QoreMysqlBindGroup::setResult(ExceptionSink* xsink) {
 
 int QoreMysqlBindGroup::execIntern(ExceptionSink* xsink) {
     assert(stmt);
+    if (bind_failed) {
+        xsink->raiseException("DBI:MYSQL:BIND-ERROR", "the last bind of the statement failed; it is not executed "
+            "until it is bound again");
+        return -1;
+    }
     myres.reset();
 
     // Check for interrupt before query execution
