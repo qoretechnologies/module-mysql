@@ -35,6 +35,26 @@ class MysqlFailedBindTest inherits QUnit::Test {
         return new Datasource(h);
     }
 
+    #! asserts that the statement is not executed after a failed bind
+    /** The driver refuses it with DBI:MYSQL:BIND-ERROR; a Qore library that keeps the state of the bind itself
+        refuses it before the driver is called, with SQLSTATEMENT-BIND-ERROR: exactly one of these two
+    */
+    private assertExecRefused(SQLStatement stmt) {
+        *hash<ExceptionInfo> ex;
+        try {
+            stmt.exec();
+        } catch (hash<ExceptionInfo> ex1) {
+            ex = ex1;
+        }
+        assertTrue(exists ex, "execution refused");
+        if (ex.err == "SQLSTATEMENT-BIND-ERROR") {
+            assertRegex("bound again", ex.desc);
+        } else {
+            assertEq("DBI:MYSQL:BIND-ERROR", ex.err);
+            assertRegex(LastBindFailed, ex.desc);
+        }
+    }
+
     private hash<auto> row(SQLStatement stmt) {
         stmt.exec();
         assertTrue(stmt.next());
@@ -53,8 +73,8 @@ class MysqlFailedBindTest inherits QUnit::Test {
         assertTrue(stmt.next());
         assertEq({"a": strmul("x", 100), "b": 1}, stmt.fetchRow(), "bound");
         assertThrows("DBI-EXEC-EXCEPTION", \stmt.bind(), (strmul("y", 200), new Mutex()));
-        assertThrows("DBI:MYSQL:BIND-ERROR", LastBindFailed, \stmt.exec());
-        assertThrows("DBI:MYSQL:BIND-ERROR", LastBindFailed, \stmt.exec());
+        assertExecRefused(stmt);
+        assertExecRefused(stmt);
         stmt.bind(strmul("z", 300), 2);
         assertTrue(stmt.next());
         assertEq({"a": strmul("z", 300), "b": 2}, stmt.fetchRow(), "bound again");
@@ -73,7 +93,7 @@ class MysqlFailedBindTest inherits QUnit::Test {
         # converted
         string bad = binary_to_string(<41ff42>, "UTF-8");
         assertThrows("ENCODING-CONVERSION-ERROR", \stmt.bind(), ("è" + strmul("y", 200), bad));
-        assertThrows("DBI:MYSQL:BIND-ERROR", LastBindFailed, \stmt.exec());
+        assertExecRefused(stmt);
         stmt.bind("ê", 2);
         assertTrue(stmt.next());
         assertEq({"a": "ê", "b": 2}, stmt.fetchRow(), "bound again");

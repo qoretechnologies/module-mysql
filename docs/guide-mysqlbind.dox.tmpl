@@ -73,9 +73,16 @@ date now = db.selectRow("select current_timestamp into :time").time;
 
     If binding the values of a prepared statement fails (ex: with \c SQLStatement::bind() given a value of a type that
     cannot be bound, or a string that cannot be converted to the character encoding of the connection), the statement
-    is not executed until it is bound again: executing it raises a \c DBI:MYSQL:BIND-ERROR exception, as the failed
-    bind can have replaced some of its values.  A value of a type that cannot be bound is found before any value is
-    replaced.
+    is not executed until it is bound again: executing it raises a \c DBI:MYSQL:BIND-ERROR exception, or
+    \c SQLSTATEMENT-BIND-ERROR when the Qore library refuses it first, as the failed bind can have replaced some of
+    its values.  A value of a type that cannot be bound is found before any value is replaced.
+
+    @section mysql_placeholder_count The Number of Placeholders
+
+    A statement is refused if the number of its values isn't the number of its placeholders: MySQL's own placeholders
+    (\c ?) have no value from Qore, so SQL with a \c ? outside of quoted text and comments raises a
+    \c DBI:MYSQL:BIND-ERROR exception before any value is bound, with \c \%v values or without them; values are given
+    with \c \%v only.
 
     @section mysql_new_connection Prepared Statements on a New Connection
 
