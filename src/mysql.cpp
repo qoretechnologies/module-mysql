@@ -1425,6 +1425,11 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
     }
 #endif
 
+    // the commit of a lost transaction is refused, as only a part of it would be committed; the commit ends the
+    // transaction in every case, as the commit of the core does
+    const bool transaction_lost = d_mysql->transaction_lost;
+    d_mysql->transaction_lost = false;
+
     if (d_mysql->aborted) {
         ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
         arg->setKeyValue("transaction_lost", true, xsink);
@@ -1433,10 +1438,7 @@ static int qore_mysql_commit(Datasource* ds, ExceptionSink* xsink) {
         return -1;
     }
 
-    // the commit of a lost transaction is refused, as only a part of it would be committed; the refused commit
-    // ends the transaction, as the commit of the core does
-    if (d_mysql->transaction_lost) {
-        d_mysql->transaction_lost = false;
+    if (transaction_lost) {
         ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
         arg->setKeyValue("transaction_lost", true, xsink);
         xsink->raiseExceptionArg("DBI:MYSQL:COMMIT-ERROR", arg.release(),

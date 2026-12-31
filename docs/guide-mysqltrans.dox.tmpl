@@ -20,6 +20,10 @@
     Datasource::commit() ends the lost transaction; nothing of the lost transaction is committed, and no statement
     runs outside of it on the new connection.  After it the datasource can be used again.
 
+    If the driver cannot connect again (the new login fails, or the sandbox refuses the connection), it closes the
+    datasource instead: the exception reports the lost transaction, and the next statement opens the datasource again
+    and runs in a new transaction.  The application then rolls the transaction back or repeats all of it.
+
     @section mysql_commit_outcome Commits with an Unknown Outcome
 
     If the client loses the reply to a commit, the server may already have committed. Since version 2.3

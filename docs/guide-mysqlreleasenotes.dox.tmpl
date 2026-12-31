@@ -17,8 +17,9 @@
     - the other prepared statements of a datasource whose connection the driver made again are prepared again on the
       new connection, with the values bound to them, when they are bound or executed next (see
       @ref mysql_new_connection)
-    - after the connection was lost in a transaction, every statement and the commit are refused until the
-      transaction is rolled back or the refused commit ends it (see @ref mysql_lost_transaction)
+    - after the connection was lost in a transaction and the driver connected again, every statement and the commit
+      are refused until the transaction is rolled back or the refused commit ends it; if it cannot connect again, the
+      next statement runs in a new transaction (see @ref mysql_lost_transaction)
 
     @section mysql2_5 mysql Driver Version 2.5
     - a host name with a semicolon, an equals sign, or a control character is refused (see @ref mysql_host_name)

@@ -508,6 +508,11 @@ class MysqlReconnectSandboxTest inherits QUnit::Test {
                 lazy.bind(3);
                 lazy.exec();
             }).err);
+            if (ds.getCapabilities() & DBI_CAP_HAS_BULK_LOAD) {
+                assertEq("DBI:MYSQL:CONNECTION-ERROR", lostError(end + ": bulk load", sub () {
+                    ds.bulkLoadBegin(table, ("id",), NOTHING);
+                }).err);
+            }
             assertEq(committed, getValues(table), end);
 
             if (end == "commit") {
