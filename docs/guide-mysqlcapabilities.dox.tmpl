@@ -15,7 +15,7 @@
     |Character encoding|Convert text between Qore strings and the database connection encoding when sending and receiving values.|@ref Qore::SQL::DBI_CAP_CHARSET_SUPPORT "DBI_CAP_CHARSET_SUPPORT"
     |Large text and binary values|Read and bind large text and binary database values as Qore strings and binary values.|@ref Qore::SQL::DBI_CAP_LOB_SUPPORT "DBI_CAP_LOB_SUPPORT"
     |Stored procedures|Execute database procedures through the DBI; procedure syntax and returned values depend on the server. See @ref mysqlstoredprocsguide.|@ref Qore::SQL::DBI_CAP_STORED_PROCEDURES "DBI_CAP_STORED_PROCEDURES"
-    |Input parameters|Pass values separately from SQL with \c %v placeholders, so values do not become SQL syntax. See @ref Qore::SQL::Datasource::exec() "Datasource::exec()".|@ref Qore::SQL::DBI_CAP_BIND_BY_VALUE "DBI_CAP_BIND_BY_VALUE"
+    |Input parameters|Pass values separately from SQL with \c \%v placeholders, so values do not become SQL syntax. See @ref Qore::SQL::Datasource::exec() "Datasource::exec()".|@ref Qore::SQL::DBI_CAP_BIND_BY_VALUE "DBI_CAP_BIND_BY_VALUE"
     |Literal SQL execution|Use @ref Qore::SQL::Datasource::execRaw() "Datasource::execRaw()" to send SQL without Qore placeholder parsing. Values must already be safely represented in the SQL.|@ref Qore::SQL::DBI_CAP_HAS_EXECRAW "DBI_CAP_HAS_EXECRAW"
     |Prepared statements|Prepare SQL once, bind parameters, and fetch results through @ref Qore::SQL::SQLStatement "SQLStatement".|@ref Qore::SQL::DBI_CAP_HAS_STATEMENT "DBI_CAP_HAS_STATEMENT"
     |Single-row queries|Provide a native implementation of @ref Qore::SQL::Datasource::selectRow() "Datasource::selectRow()" for queries expected to return at most one row.|@ref Qore::SQL::DBI_CAP_HAS_SELECT_ROW "DBI_CAP_HAS_SELECT_ROW"
