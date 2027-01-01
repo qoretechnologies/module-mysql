@@ -1,7 +1,7 @@
 mysql module for Qore
 by David Nichols
 
-Requires qore 0.8.6+ and mysql 4.1+ headers and libraries for the full driver feature set
+Requires qore 3.0+ and mysql 4.1+ headers and libraries for the full driver feature set
 
 With MySQL 4.1+ you can get transaction support and the module will use the more efficient prepared statement interface.
 

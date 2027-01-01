@@ -256,6 +256,7 @@ Datasource sub create(hash<auto> conf) {
         addTestCase("the local server", \localTest());
         addTestCase("the password", \passwordTest());
         addTestCase("the user name", \userTest());
+        addTestCase("empty values", \emptyTest());
         addTestCase("the login method", \methodTest());
         addTestCase("a pool", \poolTest());
         set_return_value(main());
@@ -491,6 +492,29 @@ sub open_string(string str, *string text) {
                 assertEq("DBI:MYSQL:OPTION-ERROR", r.ex.err, i.key);
                 assertRegex("connection has no user name", r.ex.desc ?? "", i.key);
                 assertEq((), r.logins, i.key + ": no login is sent");
+            }
+        }
+    }
+
+    emptyTest() {
+        foreach hash<auto> i in (Ways.pairIterator()) {
+            # Qore's Datasource treats an empty password ("") as unset (nullptr), so MariaDB Connector/C reads
+            # MYSQL_PWD unless the driver supplies "" for connections that cannot use process defaults
+            hash<auto> r = connect(i.key, {"user": User, "pass": ""});
+            assertEq(({"user": User, "password": LoginListener::getScrambled(i.value ? EnvPassword : "")},), r.logins,
+                i.key + ": empty password");
+            assertEq("DBI:MYSQL:CONNECT-ERROR", r.ex.err, i.key + ": empty password");
+
+            # an empty user name is treated as missing by the client library (falls back to system user);
+            # a connection that cannot use process defaults refuses it before connecting
+            r = connect(i.key, {"user": "", "pass": Password});
+            if (i.value) {
+                assertEq(1, r.logins.size(), i.key + ": empty user");
+                assertTrue(r.logins[0].user.val(), i.key + ": empty user");
+            } else {
+                assertEq("DBI:MYSQL:OPTION-ERROR", r.ex.err, i.key + ": empty user");
+                assertRegex("connection has no user name", r.ex.desc ?? "", i.key + ": empty user");
+                assertEq((), r.logins, i.key + ": empty user: no login is sent");
             }
         }
     }

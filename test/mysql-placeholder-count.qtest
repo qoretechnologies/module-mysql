@@ -1,0 +1,108 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+#
+# SQL with MySQL's own placeholders ("?") is refused; values are given with %v:
+# - with or without %v, "?" is refused before anything is bound, by Datasource::exec() and select(),
+#   SQLStatement::prepare() and prepareRaw() with bind()
+# - a "?" inside quoted text or a comment is no placeholder, nor is a %v there
+#
+# needs QORE_DB_CONNSTR_MYSQL
+
+%requires QUnit
+%requires mysql
+%exec-class MysqlPlaceholderCountTest
+
+class MysqlPlaceholderCountTest inherits QUnit::Test {
+    private {
+        const CountError = "values are given with %v only";
+    }
+
+    constructor() : QUnit::Test("MySQL placeholder count", "1.0", \ARGV) {
+        addTestCase("own placeholders with %v", \mixedTest());
+        addTestCase("own placeholders alone", \ownOnlyTest());
+        addTestCase("question marks that are no placeholders", \quotedTest());
+        addTestCase("%v alone", \valueOnlyTest());
+        set_return_value(main());
+    }
+
+    private Datasource openDb() {
+        *string target = ENV.QORE_DB_CONNSTR_MYSQL;
+        if (!target) {
+            testSkip("MySQL test database required");
+        }
+        return new Datasource(target);
+    }
+
+    private mixedTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders and 1 %v marker",
+            \ds.select(), ("select ? as a, %v as b", 1));
+        assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \ds.selectRow(), ("select %v as a, ? as b", 1));
+        assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \ds.exec(), ("select ? as a, %v as b, ? as c", 1));
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select ? as a, %v as b", 1);
+        assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \stmt.exec());
+        stmt.close();
+        stmt.prepare("select %v as a, ? as b");
+        assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \stmt.bind(), (1, 2));
+        stmt.close();
+        # the connection works after a refusal
+        assertEq({"a": 3}, ds.selectRow("select %v as a", 3));
+    }
+
+    private ownOnlyTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 1 placeholder and 0 %v markers",
+            \ds.select(), ("select ? as a",));
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepareRaw("select ? as a");
+        assertThrows("DBI:MYSQL:BIND-ERROR", CountError, \stmt.bind(), (1,));
+        stmt.close();
+        stmt.prepare("select ? as a, ? as b");
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 2 placeholders and 0 %v markers", \stmt.exec());
+        stmt.close();
+        assertEq({"a": 4}, ds.selectRow("select %v as a", 4));
+    }
+
+    private quotedTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        assertEq({"a": "why?", "b": 5}, ds.selectRow("select 'why?' as a, %v as b", 5));
+        assertEq({"a": "%v?", "b": 6}, ds.selectRow("select '%v?' as a, %v as b", 6));
+        assertEq({"b": 7}, ds.selectRow("select /* ? %v */ %v as b -- ? %v\n", 7));
+        # a quote escaped with a backslash: the server reads the text 'it\'s ?', with no placeholder
+        assertThrows("DBI:MYSQL:BIND-ERROR", "the SQL has 0 placeholders and 1 %v marker", \ds.selectRow(),
+            ("select 'it\\'s %v' as a", 1));
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepareRaw("select 'is it?' as a");
+        stmt.exec();
+        assertTrue(stmt.next());
+        assertEq({"a": "is it?"}, stmt.fetchRow());
+        stmt.close();
+    }
+
+    private valueOnlyTest() {
+        Datasource ds = openDb();
+        on_exit ds.rollback();
+        assertEq({"a": 1, "b": "x"}, ds.selectRow("select %v as a, %v as b", 1, "x"));
+        assertEq({"a": NULL}, ds.selectRow("select %v as a"));
+        SQLStatement stmt(ds);
+        on_exit stmt.close();
+        stmt.prepare("select %v as a, %v as b");
+        stmt.bind(2, "y");
+        stmt.exec();
+        assertTrue(stmt.next());
+        assertEq({"a": 2, "b": "y"}, stmt.fetchRow());
+        stmt.close();
+        stmt.prepare("select %v as a, %v as b");
+        stmt.bind(3, "z");
+        stmt.exec();
+        assertTrue(stmt.next());
+        assertEq({"a": 3, "b": "z"}, stmt.fetchRow());
+    }
+}

@@ -30,6 +30,10 @@
 #include <qore/Qore.h>
 #include <qore/QoreSandboxManager.h>
 
+#ifndef QORE_HAS_DBI_CONNECT_DENIED_MSG
+#error "qore-mysql-module requires Qore headers providing qore_dbi_msg_restricted() and qore_dbi_raise_connect_denied() (QORE_HAS_DBI_CONNECT_DENIED_MSG)"
+#endif
+
 #include "MysqlHost.h"
 #include "MysqlRedact.h"
 
@@ -59,6 +63,7 @@ typedef bool my_bool;
 #define MYSQL_OPT_COLLATION "collation"
 #define QORE_MYSQL_OPT_CONNECT_TIMEOUT "connect-timeout"
 #define QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "no-process-defaults"
+#define QORE_MYSQL_OPT_MAX_RESPONSE_SIZE "max_response_size"
 
 //! Reads a value of the no-process-defaults option
 /** An option in a datasource string is text, which the conversions of Qore do not read as a boolean, so the text is read
@@ -112,6 +117,49 @@ static inline int qore_mysql_parse_no_process_defaults(const QoreValue& v, bool&
     // the value is not shown, as it can be a part of a datasource string that was split in another way than intended
     xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "the value of the '" QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS "' option "
         "must be a boolean or one of the texts true, false, yes, no, on, off, 1 and 0");
+    return -1;
+}
+
+//! Parses and validates the max_response_size option (integer >= 0, or strict base-10 integer string for datasource strings; qore#10299)
+static inline int qore_mysql_parse_max_response_size(const QoreValue& v, int64& limit, ExceptionSink* xsink) {
+    if (v.getType() == NT_INT) {
+        int64 val = v.getAsBigInt();
+        if (val < 0) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR", "max_response_size must be >= 0 (got %lld)",
+                static_cast<long long>(val));
+            return -1;
+        }
+        limit = val;
+        return 0;
+    }
+    if (v.getType() == NT_STRING) {
+        QoreStringDataHelper value(v);
+        QoreString str(value.c_str(), value.size(), value.getEncoding());
+        str.trim();
+        const char* s = str.c_str();
+        if (!s || !*s) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got empty string)");
+            return -1;
+        }
+        if (*s == '-') {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be >= 0 (got '%s')", s);
+            return -1;
+        }
+        errno = 0;
+        char* end = nullptr;
+        long long val = strtoll(s, &end, 10);
+        if (errno == ERANGE || !end || end == s || *end != '\0' || val < 0) {
+            xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+                "max_response_size must be a non-negative integer (got '%s')", s);
+            return -1;
+        }
+        limit = static_cast<int64>(val);
+        return 0;
+    }
+    xsink->raiseException("DBI:MYSQL:OPTION-ERROR",
+        "max_response_size must be a non-negative integer (got type '%s')", v.getTypeName());
     return -1;
 }
 
@@ -175,6 +223,9 @@ private:
    } *bi;
    QoreMysqlConnection* conn;
    const QoreEncoding* enc;
+   uint64_t total_bytes = 0;
+   int64 max_response_size = 0;
+   bool limit_exceeded = false;
 
 public:
    DLLLOCAL MyResult(QoreMysqlConnection* c, const QoreEncoding* n_enc)
@@ -217,6 +268,9 @@ public:
       // after the buffers, which are freed by column
       field.clear();
       num_fields = 0;
+      total_bytes = 0;
+      max_response_size = 0;
+      limit_exceeded = false;
    }
 
    //! copies the description of the statement's result columns; a statement without a result has none
@@ -248,7 +302,62 @@ public:
    }
 
    DLLLOCAL int bind(MYSQL_STMT *stmt);
+   //! Rebinds string/BLOB columns with zero-length buffers before draining unread rows so no previously stolen
+   //! or freed buffer pointer can ever be written by mysql_stmt_fetch() (qore#10299).
+   DLLLOCAL int bindZeroLengthForDrain(MYSQL_STMT* stmt) {
+      if (!bindbuf || !num_fields) {
+         return 0;
+      }
+      for (int i = 0; i < num_fields; ++i) {
+         if (bindbuf[i].buffer_type == MYSQL_TYPE_STRING || bindbuf[i].buffer_type == MYSQL_TYPE_BLOB) {
+            if (bindbuf[i].buffer) {
+               free(bindbuf[i].buffer);
+               bindbuf[i].buffer = nullptr;
+            }
+            bindbuf[i].buffer_length = 0;
+         }
+      }
+      return mysql_stmt_bind_result(stmt, bindbuf) ? -1 : 0;
+   }
    DLLLOCAL QoreValue getBoundColumnValue(int i, bool destructive = false);
+
+   //! Counts server payload bytes plus 8 bytes per cell (minimum 8 bytes per row) for the current row (qore#10299)
+   DLLLOCAL uint64_t currentRowBytes() const {
+      if (num_fields <= 0) {
+         return 8;
+      }
+      uint64_t row_bytes = 0;
+      for (int i = 0; i < num_fields; ++i) {
+         row_bytes += (bi[i].mnull ? 0 : static_cast<uint64_t>(bi[i].mlen)) + 8;
+      }
+      return row_bytes;
+   }
+
+   //! Checks and accumulates the current row's size against max_response_size (qore#10299)
+   DLLLOCAL int checkResponseSize(ExceptionSink* xsink) {
+      if (max_response_size <= 0) {
+         return 0;
+      }
+      uint64_t row_bytes = currentRowBytes();
+      uint64_t limit = static_cast<uint64_t>(max_response_size);
+      if (row_bytes > limit - total_bytes) {
+         limit_exceeded = true;
+         xsink->raiseException("DBI:MYSQL:RESPONSE-SIZE-ERROR",
+            "MySQL query result exceeded max_response_size limit of %lld bytes",
+            static_cast<long long>(max_response_size));
+         return -1;
+      }
+      total_bytes += row_bytes;
+      return 0;
+   }
+
+   DLLLOCAL bool wasLimitExceeded() const {
+      return limit_exceeded;
+   }
+
+   DLLLOCAL int64 getMaxResponseSize() const {
+      return max_response_size;
+   }
 
    DLLLOCAL bool isColumnNull(int i) const {
       return bi[i].mnull;
@@ -385,6 +494,24 @@ public:
     }
 
     DLLLOCAL int bindValue(const QoreMysqlConnection& conn, MYSQL_BIND *buf, ExceptionSink* xsink);
+
+    //! returns true if a value of this type can be bound
+    DLLLOCAL static bool canBind(const QoreValue& v) {
+        switch (v.getType()) {
+            case NT_NOTHING:
+            case NT_NULL:
+            case NT_STRING:
+            case NT_DATE:
+            case NT_BINARY:
+            case NT_BOOLEAN:
+            case NT_INT:
+            case NT_FLOAT:
+            case NT_NUMBER:
+                return true;
+            default:
+                return false;
+        }
+    }
 };
 
 DLLLOCAL MYSQL* qore_mysql_init(Datasource *ds, ExceptionSink* xsink);
@@ -416,11 +543,15 @@ DLLLOCAL int mysql_set_collation(Datasource& ds, MYSQL* db, const char* collatio
     @return the exception argument hash; always returns a value
 */
 static inline QoreHashNode* qore_mysql_make_error_arg(unsigned int errnum, const char* sqlstate,
-        const char* diag, ExceptionSink* xsink) {
+        const char* diag, ExceptionSink* xsink, bool include_diag = true, bool include_code = true) {
     ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
     arg->setKeyValue(QORE_MYSQL_ALTERR, new QoreStringNode(sqlstate ? sqlstate : ""), xsink);
-    arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
-    arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
+    if (include_code) {
+        arg->setKeyValue(QORE_MYSQL_ALTERR_CODE, static_cast<int64>(errnum), xsink);
+    }
+    if (include_diag) {
+        arg->setKeyValue(QORE_MYSQL_ALTERR_DIAG, new QoreStringNode(diag ? diag : ""), xsink);
+    }
     return arg.release();
 }
 
@@ -445,24 +576,139 @@ static inline bool qore_mysql_reply_lost(unsigned int code) {
     }
 }
 
+//! returns true if the connected (or handshaked) server reports itself as MariaDB (qore#10174)
+static inline bool qore_mysql_is_mariadb(MYSQL* db) {
+    const char* info = db ? mysql_get_server_info(db) : nullptr;
+    return info && strstr(info, "MariaDB") != nullptr;
+}
+
+static inline bool qore_mysql_ds_is_mariadb(const Datasource& ds);
+
+//! returns true if the MySQL/MariaDB error code belongs to the client library (not the server; qore#10174)
+static inline bool qore_mysql_is_client_error(unsigned int code) {
+    // MariaDB server error ER_SECURE_TRANSPORT_REQUIRED (2142) falls inside 2000..2999, outside all client codes
+    // (CR_MIN_ERROR..2099); mysql_get_server_info() is cleared by Connector/C on failed connect, so classify 2142
+    // directly as a server error
+    if (code == 2142) {
+        return false;
+    }
+    // standard MySQL/MariaDB client error range (2000..2999)
+    if (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) {
+        return true;
+    }
+    // MariaDB Connector/C client error range (5000..5999, e.g. CR_EVENT_CREATE_FAILED..CR_MARIADB_LAST_ERROR)
+    if (code >= 5000 && code <= 5999) {
+        return true;
+    }
+    return false;
+}
+
+//! returns true if the MySQL/MariaDB error code or SQLSTATE indicates a broken or lost connection (qore#10174)
+static inline bool qore_mysql_connection_lost(unsigned int code, const char* state, bool is_mariadb) {
+    if (qore_mysql_reply_lost(code)) {
+        return true;
+    }
+    switch (code) {
+        case CR_SERVER_GONE_ERROR:
+        case CR_CONNECTION_ERROR:
+        case CR_CONN_HOST_ERROR:
+        case CR_UNKNOWN_HOST:
+        case CR_IPSOCK_ERROR:
+        case CR_SOCKET_CREATE_ERROR:
+#ifdef CR_ERR_NET_WRITE
+        case CR_ERR_NET_WRITE:
+#endif
+#ifdef CR_ERR_NET_UNCOMPRESS
+        case CR_ERR_NET_UNCOMPRESS:
+#endif
+        case 1053: // ER_SERVER_SHUTDOWN
+        case 1077: // ER_NORMAL_SHUTDOWN
+        case 1079: // ER_SHUTDOWN_COMPLETE
+        case 1080: // ER_FORCING_CLOSE
+        case 1152: // ER_ABORTING_CONNECTION
+        case 1158: // ER_NET_READ_ERROR
+        case 1159: // ER_NET_READ_INTERRUPTED
+        case 1160: // ER_NET_ERROR_ON_WRITE
+        case 1161: // ER_NET_WRITE_INTERRUPTED
+        case 1184: // ER_NEW_ABORTING_CONNECTION
+            return true;
+        case 1927: // ER_CONNECTION_KILLED (MariaDB, SQLSTATE 70100)
+            return is_mariadb;
+        case 3169: // ER_SESSION_WAS_KILLED (MySQL 8, SQLSTATE HY000)
+        case 4031: // ER_CLIENT_INTERACTION_TIMEOUT (MySQL 8, SQLSTATE HY000; in MariaDB 4031 is ER_REFERENCED_TRG_DOES_NOT_EXIST)
+            return !is_mariadb;
+        default:
+            break;
+    }
+    // SQLSTATE class "08" is Connection Exception (e.g. 08S01, 08004, 08003)
+    if (state && state[0] == '0' && state[1] == '8') {
+        return true;
+    }
+    return false;
+}
+
 //! Snapshot the native diagnostic before formatting the exception description or its structured argument.
 struct MysqlDiagnostic {
     unsigned int code;
     const char* state;
     std::string text;
+    bool omit_diag = false;
+    bool omit_code = false;
 
-    MysqlDiagnostic(const Datasource& ds, MYSQL* db)
-        : code(mysql_errno(db)), state(mysql_sqlstate(db)),
-          text(mysql_mask_diagnostic(mysql_error(db), ds.getUsername(), ds.getPassword(), ds.getDBName())) {
+    MysqlDiagnostic(const Datasource& ds, MYSQL* db, bool connecting = false)
+        : code(mysql_errno(db)), state(mysql_sqlstate(db)) {
+        init(ds, mysql_error(db), connecting, qore_mysql_is_mariadb(db));
     }
 
-    MysqlDiagnostic(const Datasource& ds, MYSQL_STMT* stmt)
-        : code(mysql_stmt_errno(stmt)), state(mysql_stmt_sqlstate(stmt)),
-          text(mysql_mask_diagnostic(mysql_stmt_error(stmt), ds.getUsername(), ds.getPassword(), ds.getDBName())) {
+    MysqlDiagnostic(const Datasource& ds, MYSQL_STMT* stmt, MYSQL* db = nullptr)
+        : code(mysql_stmt_errno(stmt)), state(mysql_stmt_sqlstate(stmt)) {
+        init(ds, mysql_stmt_error(stmt), false, db ? qore_mysql_is_mariadb(db) : qore_mysql_ds_is_mariadb(ds));
+    }
+
+    void init(const Datasource& ds, const char* raw_msg, bool connecting, bool is_mariadb) {
+        // for restricted callers whose connect failed or whose working connection was lost, emit fixed neutral text
+        // with machine-readable error code / SQLSTATE and omit alterr_diag so no client library or server text is
+        // exposed; when no connection was made and the code comes from the client library, omit alterr_code too
+        // (qore#10174)
+        if (qore_dbi_msg_restricted() && (connecting || qore_mysql_connection_lost(code, state, is_mariadb))) {
+            omit_diag = true;
+            bool has_server_code = code > 0 && !qore_mysql_is_client_error(code);
+            bool has_state = state && *state && strcmp(state, "00000");
+            if (connecting) {
+                if (has_server_code) {
+                    if (has_state) {
+                        QoreStringMaker msg("the mysql server refused the connection (error %u, SQLSTATE %s)",
+                            code, state);
+                        text = msg.c_str();
+                    } else {
+                        QoreStringMaker msg("the mysql server refused the connection (error %u)", code);
+                        text = msg.c_str();
+                    }
+                } else {
+                    omit_code = true;
+                    text = "cannot connect to the mysql server";
+                }
+            } else {
+                if (has_server_code) {
+                    if (has_state) {
+                        QoreStringMaker msg("the connection to the mysql server was lost (error %u, SQLSTATE %s)",
+                            code, state);
+                        text = msg.c_str();
+                    } else {
+                        QoreStringMaker msg("the connection to the mysql server was lost (error %u)", code);
+                        text = msg.c_str();
+                    }
+                } else {
+                    text = "the connection to the mysql server was lost";
+                }
+            }
+            return;
+        }
+        text = mysql_mask_diagnostic(raw_msg, ds.getUsername(), ds.getPassword(), ds.getDBName());
     }
 
     QoreHashNode* arg(ExceptionSink* xsink) const {
-        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink);
+        return qore_mysql_make_error_arg(code, state, text.c_str(), xsink, !omit_diag, !omit_code);
     }
 
     void raise(ExceptionSink* xsink, const char* id, const char* prefix = "") const {
@@ -470,6 +716,10 @@ struct MysqlDiagnostic {
     }
 
     void raiseNumbered(ExceptionSink* xsink, const char* id) const {
+        if (omit_diag) {
+            xsink->raiseExceptionArg(id, arg(xsink), "%s", text.c_str());
+            return;
+        }
         xsink->raiseExceptionArg(id, arg(xsink), "error %u: %s", code, text.c_str());
     }
 };
@@ -493,6 +743,9 @@ static inline int qore_mysql_stmt_fetch(const Datasource& ds, MYSQL_STMT* stmt, 
         MyResult* res = nullptr) {
     int rc = mysql_stmt_fetch(stmt);
     if (!rc) {
+        if (res && res->checkResponseSize(xsink)) {
+            return -1;
+        }
         return 1;
     }
     if (rc == MYSQL_NO_DATA) {
@@ -502,6 +755,9 @@ static inline int qore_mysql_stmt_fetch(const Datasource& ds, MYSQL_STMT* stmt, 
         // a string or binary value longer than its buffer is read again whole (issue #59)
         if (res) {
             if (!res->refetchTruncated(stmt, xsink)) {
+                if (res->checkResponseSize(xsink)) {
+                    return -1;
+                }
                 return 1;
             }
             if (*xsink) {
@@ -553,6 +809,21 @@ public:
     int numeric_support;
     std::string collation;
     unsigned int connect_timeout = 0;
+    //! maximum result size in bytes for a single query (0 = no limit; qore#10299)
+    int64 max_response_size = 0;
+    //! true when a statement close aborted the socket because an unread rest exceeded the drain cap (qore#10299)
+    bool aborted = false;
+    //! the number of the connection to the server: it changes when the driver connects again
+    /** a statement prepared on another connection has a statement handle that the client library detached when it
+        closed that connection; it is prepared again before it is executed
+    */
+    unsigned connection_number = 0;
+    //! true when the connection was lost in a transaction and made again: the transaction is lost
+    /** cleared when the transaction ends (a rollback, or a commit, which is refused); while it is set, no statement
+        is executed and no row is loaded, and a statement prepared in the lost transaction is not prepared again on
+        the new connection, so that no part of the transaction runs outside of it
+    */
+    bool transaction_lost = false;
     //! the login uses no value of the process; applies when opening or reconnecting
     bool no_process_defaults = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
@@ -589,9 +860,14 @@ public:
     DLLLOCAL int reconnect(Datasource *ds, MYSQL_STMT *&stmt, ExceptionSink* xsink) {
         // throw an exception if a transaction is in progress
         if (wasInTransaction(ds)) {
-            // the argument has the error of the statement that found the connection lost
-            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", MysqlDiagnostic(*ds, stmt).arg(xsink),
+            ReferenceHolder<QoreHashNode> arg(
+                aborted ? new QoreHashNode(autoTypeInfo) : MysqlDiagnostic(*ds, stmt).arg(xsink), xsink);
+            if (aborted) {
+                arg->setKeyValue("transaction_lost", true, xsink);
+            }
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
                 "connection to MySQL database server lost while in a transaction; transaction has been lost");
+            transaction_lost = true;
         }
 
 #ifdef QORE_HAS_DBI_CHECK_RECONNECT
@@ -619,6 +895,8 @@ public:
         printd(5, "mysql datasource %p reconnected after its connection was lost\n", ds);
         mysql_close(db);
         db = new_db;
+        ++connection_number;
+        aborted = false;
 #ifdef QORE_MYSQL_HAVE_BULK_LOAD
         installLocalInfileHandler();
 #endif
@@ -632,12 +910,67 @@ public:
         return stmt ? 0 : -1;
     }
 
+    //! Reconnects a connection marked aborted by a prior SQLStatement close before a non-prepared query (qore#10299).
+    DLLLOCAL int reconnectIfAborted(Datasource* ds, ExceptionSink* xsink) {
+        if (!aborted) {
+            return 0;
+        }
+        // a transaction in progress is lost; the connection is made again, and the transaction stays lost until it is
+        // rolled back, as after reconnect()
+        const bool in_transaction = wasInTransaction(ds);
+        if (in_transaction) {
+            ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+            arg->setKeyValue("transaction_lost", true, xsink);
+            xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
+                "connection to MySQL database server lost while in a transaction; transaction has been lost");
+            transaction_lost = true;
+        }
+#ifdef QORE_HAS_DBI_CHECK_RECONNECT
+        if (qore_dbi_check_reconnect(ds, xsink)) {
+            ds->connectionAborted();
+            return -1;
+        }
+#endif
+        MYSQL* new_db = qore_mysql_init(ds, xsink);
+        if (!new_db) {
+            ds->connectionAborted();
+            return -1;
+        }
+        if (!collation.empty() && mysql_set_collation(*ds, new_db, collation.c_str(), xsink)) {
+            mysql_close(new_db);
+            return -1;
+        }
+        mysql_close(db);
+        db = new_db;
+        ++connection_number;
+        aborted = false;
+#ifdef QORE_MYSQL_HAVE_BULK_LOAD
+        installLocalInfileHandler();
+#endif
+        return in_transaction ? -1 : 0;
+    }
+
     DLLLOCAL int commit() {
         return mysql_commit(db);
     }
 
     DLLLOCAL int rollback() {
         return mysql_rollback(db);
+    }
+
+    //! raises DBI:MYSQL:CONNECTION-ERROR with transaction_lost = True if the transaction was lost
+    /** @return 0 if the transaction was not lost, -1 if an exception was raised
+    */
+    DLLLOCAL int checkTransactionLost(ExceptionSink* xsink) const {
+        if (!transaction_lost) {
+            return 0;
+        }
+        ReferenceHolder<QoreHashNode> arg(new QoreHashNode(autoTypeInfo), xsink);
+        arg->setKeyValue("transaction_lost", true, xsink);
+        xsink->raiseExceptionArg("DBI:MYSQL:CONNECTION-ERROR", arg.release(),
+            "the connection to the MySQL database server was lost in the transaction, which has been lost; no "
+            "statement is executed until the transaction is rolled back");
+        return -1;
     }
 
     DLLLOCAL int q_errno() {
@@ -661,6 +994,9 @@ public:
         }
         if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
             return qore_mysql_parse_no_process_defaults(val, no_process_defaults, xsink);
+        }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_MAX_RESPONSE_SIZE)) {
+            return qore_mysql_parse_max_response_size(val, max_response_size, xsink);
         }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT)) {
             numeric_support = OPT_NUM_OPTIMAL;
@@ -709,6 +1045,9 @@ public:
         if (!strcasecmp(opt, QORE_MYSQL_OPT_NO_PROCESS_DEFAULTS)) {
             return no_process_defaults;
         }
+        if (!strcasecmp(opt, QORE_MYSQL_OPT_MAX_RESPONSE_SIZE)) {
+            return max_response_size;
+        }
         if (!strcasecmp(opt, DBI_OPT_NUMBER_OPT))
             return numeric_support == OPT_NUM_OPTIMAL;
 
@@ -727,6 +1066,10 @@ public:
 
         assert(!strcasecmp(opt, DBI_OPT_TIMEZONE));
         return new QoreStringNode(tz_get_region_name(server_tz));
+    }
+
+    DLLLOCAL int64 getMaxResponseSize() const {
+        return max_response_size;
     }
 
     DLLLOCAL int getNumeric() const {
@@ -775,8 +1118,14 @@ protected:
     QoreMysqlBindNode *head, *tail;
     QoreString *str;
     MYSQL_STMT *stmt;
+    //! the number of the connection that the statement was prepared on (QoreMysqlConnection::connection_number)
+    unsigned prepared_connection = 0;
     bool hasOutput;
     MYSQL_BIND *bind;
+    //! true while the last bind failed: the statement is not executed until a whole bind succeeds
+    /** set while the last bind has not succeeded; the statement is not executed until it is bound again
+    */
+    bool bind_failed = false;
     Datasource *ds;
     QoreMysqlConnection* mydata;
     int len;
@@ -785,6 +1134,14 @@ protected:
 
     // returns -1 = error, 0 = OK, 1 = server doesn't support prepared statements
     DLLLOCAL int prepare(bool unsupported_ok, ExceptionSink* xsink);
+
+    //! prepares and binds the statement again on the connection, which is not the one it was prepared on
+    /** does not connect again: an error is raised, the statement keeps its handle, and the next execution prepares
+        it again
+
+        @return 0 for OK, -1 if an exception was raised
+    */
+    DLLLOCAL int prepareAgain(ExceptionSink* xsink);
 
     // returns -1 = error, 0 = OK
     DLLLOCAL int rebindArgs(const QoreListNode* args, ExceptionSink* xsink);
@@ -836,7 +1193,7 @@ public:
         delete this;
     }
 
-    DLLLOCAL void reset(ExceptionSink* xsink);
+    DLLLOCAL void reset(ExceptionSink* xsink, bool allow_abort_conn = true);
 
     // returns 0=OK, -1=error and exception raised, 1=statement cannot be prepared
     DLLLOCAL int prepareAndBind(const QoreString *ostr, const QoreListNode *args, ExceptionSink* xsink);
@@ -912,5 +1269,10 @@ private:
     //! true while next() has fetched a row into the result buffers that fetchRow() returns (issue #67)
     bool have_row = false;
 };
+
+static inline bool qore_mysql_ds_is_mariadb(const Datasource& ds) {
+    const QoreMysqlConnection* conn = static_cast<const QoreMysqlConnection*>(ds.getPrivateData());
+    return conn ? qore_mysql_is_mariadb(conn->db) : false;
+}
 
 #endif // _QORE_MYSQL_H

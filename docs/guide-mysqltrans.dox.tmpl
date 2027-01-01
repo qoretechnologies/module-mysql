@@ -10,6 +10,20 @@
 
     Additionally the <tt>CLIENT_FOUND_ROWS</tt> option is set for each connection, so <tt>Datasource::exec()</tt> will return the number of rows affected by insert/update queries, etc in a manner consistent with other Qore DBI drivers (if this option is not set and a single row is updated with the same values, 0 would be returned instead of 1 which would not conform to the behavior of other Qore DBI drivers).
 
+    @section mysql_lost_transaction A Connection Lost in a Transaction
+
+    When the driver finds the connection lost in a transaction, it raises a \c DBI:MYSQL:CONNECTION-ERROR exception
+    and connects again; the transaction is lost.  Since version 2.6 the driver then raises a
+    \c DBI:MYSQL:CONNECTION-ERROR exception for every statement (Datasource::exec(), Datasource::execRaw(), the
+    selects, SQLStatement and a bulk load) and a \c DBI:MYSQL:COMMIT-ERROR exception for Datasource::commit(), each
+    with \c transaction_lost set to \c True in its argument, until Datasource::rollback() or a refused
+    Datasource::commit() ends the lost transaction; nothing of the lost transaction is committed, and no statement
+    runs outside of it on the new connection.  After it the datasource can be used again.
+
+    If the driver cannot connect again (the new login fails, or the sandbox refuses the connection), it closes the
+    datasource instead: the exception reports the lost transaction, and the next statement opens the datasource again
+    and runs in a new transaction.  The application then rolls the transaction back or repeats all of it.
+
     @section mysql_commit_outcome Commits with an Unknown Outcome
 
     If the client loses the reply to a commit, the server may already have committed. Since version 2.3

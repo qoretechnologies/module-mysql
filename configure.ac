@@ -1,7 +1,7 @@
 # Process this file with autoconf to produce a configure script.
 
 # AC_PREREQ(2.59)
-AC_INIT([qore-mysql-module], [2.5],
+AC_INIT([qore-mysql-module], [2.6],
         [David Nichols <david@qore.org>],
         [qore-mysql-module])
 AM_INIT_AUTOMAKE([no-dist-gzip dist-bzip2 tar-ustar])
@@ -624,6 +624,12 @@ MYSQL mysql; mysql_init(&mysql);
         if test -n "`grep mysql_real_connect_start ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_REAL_CONNECT_START, 1, [Define if the MariaDB nonblocking connection API is available])
         fi
+        if test -n "`grep mysql_get_socket ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MYSQL_GET_SOCKET, 1, [Define if MariaDB's mysql_get_socket() is available])
+        fi
+        if test -n "`grep 'my_socket fd' ${with_mysql_includes}/*.h`"; then
+           AC_DEFINE(HAVE_MYSQL_NET_FD, 1, [Define if MYSQL::net.fd is available])
+        fi
         if test -n "`grep mysql_library_init ${with_mysql_includes}/*.h`"; then
            AC_DEFINE(HAVE_MYSQL_LIBRARY_INIT, 1, Define if mysql_library_init and mysql_library_end functions are available)
         fi
@@ -759,8 +765,8 @@ else
       AC_DEFINE_UNQUOTED([QORE_VERSION_CODE], $qvc, [define when missing in Qore headers])
    fi
 
-   if test $qvc -lt 900; then
-      AC_MSG_ERROR([found $qore_version; this module requires at least version 0.9])
+   if test $qvc -lt 30000; then
+      AC_MSG_ERROR([found $qore_version; this module requires at least version 3.0])
    fi
 
    AC_MSG_RESULT([${qore_version} OK])

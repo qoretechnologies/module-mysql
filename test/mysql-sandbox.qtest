@@ -53,6 +53,8 @@ class MysqlSandboxTest inherits QUnit::Test {
         addTestCase("a socket directory replaced after the check is not used", \testPinnedSocketSwap());
         addTestCase("a socket replaced by a link after the check is not used", \testPinnedSocketLeafSwap());
         addTestCase("a sandbox refuses raw datasources by default", \testRawDefault());
+        addTestCase("connect and lost-connection errors use neutral text for restricted callers",
+            \testNeutralConnectAndLostErrors());
         set_return_value(main());
     }
 
@@ -126,6 +128,42 @@ string sub open_desc(hash<auto> c) {
     } catch (hash<ExceptionInfo> ex) {
         return ex.desc;
     }
+}
+
+hash<ExceptionInfo> sub open_ex(hash<auto> c) {
+    try {
+        Datasource ds(c);
+        ds.open();
+        ds.close();
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"open unexpectedly succeeded\";
+}
+
+hash<ExceptionInfo> sub select_ex(hash<auto> c, string sql) {
+    Datasource ds(c);
+    ds.open();
+    on_exit ds.close();
+    try {
+        ds.select(sql);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"select unexpectedly succeeded\";
+}
+
+hash<ExceptionInfo> sub commit_ex(hash<auto> c) {
+    Datasource ds(c);
+    ds.open();
+    on_exit ds.close();
+    ds.beginTransaction();
+    try {
+        ds.commit();
+    } catch (hash<ExceptionInfo> ex) {
+        return ex;
+    }
+    throw \"UNEXPECTED-SUCCESS\", \"commit unexpectedly succeeded\";
 }", "mysql-sandbox");
         return p;
     }
@@ -174,11 +212,19 @@ string sub open_desc(hash<auto> c) {
     }
 
     testRefused() {
+        # qore#10174: restricted callers receive neutral refusal text naming no destination
         Program p = sandboxed(denyTestNet());
         string desc = p.callFunction("open_desc", dummy({"host": "203.0.113.1", "port": 3306}));
-        # refused by the address check, not because the driver could not report its destination
-        assertRegex("203\\.0\\.113\\.1", desc);
-        assertNRegex("cannot report", desc);
+        assertEq("the mysql connection is denied by the sandbox", desc);
+        assertFalse(desc.find("203.0.113.1") >= 0);
+
+        # trusted callers still see the denied destination address
+        SandboxManager tsm = denyTestNet();
+        tsm.setUncontrolledApiPolicy(True);
+        Program tp = sandboxed(tsm);
+        string tdesc = tp.callFunction("open_desc", dummy({"host": "203.0.113.1", "port": 3306}));
+        assertRegex("203\\.0\\.113\\.1", tdesc);
+        assertNRegex("cannot report", tdesc);
     }
 
     testHostName() {
@@ -529,6 +575,393 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
         assertEq("DATASOURCE-ACCESS-DENIED", rv.err, "the open is refused");
         # a pending connection makes a listening socket readable
         assertFalse(server.isDataAvailable(0), "the driver did not connect");
+    }
+
+    #! minimal MySQL v10 stand-in server for testing connect refusal, connect drop, working-connection loss, and
+    #! non-fatal statement errors without an external server (qore#10174)
+    private static hash<auto> startMysqlStandIn(string mode, string server_ver = "8.0.0-standin") {
+        Socket listener();
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        int port = listener.getSocketInfo().port;
+        Counter done(1);
+        code pkt = binary sub (int seq, binary payload) {
+            int n = payload.size();
+            return parse_hex_string(sprintf("%02x%02x%02x%02x",
+                n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, seq & 0xff)) + payload;
+        };
+        code errPkt = binary sub (int seq, int code, string sqlstate, string msg) {
+            binary body = <ff>
+                + parse_hex_string(sprintf("%02x%02x", code & 0xff, (code >> 8) & 0xff))
+                + binary("#" + sqlstate + msg);
+            return pkt(seq, body);
+        };
+        code okPkt = binary sub (int seq) {
+            return pkt(seq, <00000002000000>);
+        };
+        background sub () {
+            on_exit done.dec();
+            on_exit listener.close();
+            *Socket c = listener.accept(5s);
+            if (!c) {
+                return;
+            }
+            on_exit c.close();
+            try {
+                if (mode == "drop_connect") {
+                    c.shutdown();
+                    return;
+                }
+                # Initial Handshake Packet (protocol v10): CLIENT_PROTOCOL_41 (0x0200) | CLIENT_SECURE_CONNECTION
+                # (0x8000) | CLIENT_PLUGIN_AUTH (0x00080000)
+                binary hs = <0a>
+                    + binary(server_ver) + <00>
+                    + <01000000>
+                    + binary("12345678") + <00>
+                    + <00a2>     # cap_low = 0xa200 (PROTOCOL_41 | SECURE_CONNECTION | TRANSACTIONS)
+                    + <21>       # utf8_general_ci
+                    + <0200>     # SERVER_STATUS_AUTOCOMMIT
+                    + <0800>     # cap_high = 0x0008 (CLIENT_PLUGIN_AUTH)
+                    + <15>       # auth_plugin_data_len = 21
+                    + <00000000000000000000>
+                    + binary("123456789012") + <00>
+                    + binary("mysql_native_password") + <00>;
+                c.send(pkt(0, hs));
+                # read client HandshakeResponse41
+                binary hdr = c.recvBinary(4, 5s);
+                int rlen = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16);
+                if (rlen > 0) {
+                    c.recvBinary(rlen, 5s);
+                }
+                if (mode == "refuse_login") {
+                    c.send(errPkt(2, 1045, "28000", "Access denied for user 'secret-mysql-user'@'10.99.88.77'"));
+                    c.shutdown();
+                    try {
+                        c.recvBinary(1, 1s);
+                    } catch () {
+                    }
+                    return;
+                }
+                if (mode == "refuse_locked_3118") {
+                    c.send(errPkt(2, 3118, "HY000",
+                        "Access denied for user 'secret-mysql-user'@'10.99.88.77'. Account is locked."));
+                    c.shutdown();
+                    try {
+                        c.recvBinary(1, 1s);
+                    } catch () {
+                    }
+                    return;
+                }
+                if (mode == "refuse_tls_2142") {
+                    c.send(errPkt(2, 2142, "HY000",
+                        "Connections using insecure transport are prohibited for 'secret-mysql-user'"));
+                    c.shutdown();
+                    try {
+                        c.recvBinary(1, 1s);
+                    } catch () {
+                    }
+                    return;
+                }
+                # accept login
+                c.send(okPkt(2));
+                # handle init queries (SET NAMES / SET autocommit / SET SESSION TRANSACTION ISOLATION LEVEL) and test query
+                while (True) {
+                    binary chdr = c.recvBinary(4, 5s);
+                    int clen = chdr[0] | (chdr[1] << 8) | (chdr[2] << 16);
+                    int cseq = chdr[3];
+                    binary cbody = clen > 0 ? c.recvBinary(clen, 5s) : binary();
+                    if (!cbody.size() || cbody[0] == 0x01) {
+                        # COM_QUIT
+                        return;
+                    }
+                    string sql = cbody.size() > 1 ? cbody.substr(1).toString("UTF-8") : "";
+                    if (mode == "drop_commit" && sql.lwr() == "commit") {
+                        c.shutdown();
+                        return;
+                    }
+                    if (sql.find("SELECT 1") >= 0) {
+                        if (mode == "fatal_query") {
+                            c.send(errPkt(cseq + 1, 1053, "08S01",
+                                "Server shutdown in progress for user 'secret-pooler-user'"));
+                            c.shutdown();
+                            try {
+                                c.recvBinary(1, 1s);
+                            } catch () {
+                            }
+                            return;
+                        }
+                        if (mode == "timeout_4031") {
+                            c.send(errPkt(cseq + 1, 4031, "HY000",
+                                "The client was disconnected by the server because of inactivity for 'secret-pooler-user'"));
+                            c.shutdown();
+                            try {
+                                c.recvBinary(1, 1s);
+                            } catch () {
+                            }
+                            return;
+                        }
+                        if (mode == "killed_1927") {
+                            c.send(errPkt(cseq + 1, 1927, "70100",
+                                "Connection was killed for user 'secret-pooler-user'"));
+                            c.shutdown();
+                            try {
+                                c.recvBinary(1, 1s);
+                            } catch () {
+                            }
+                            return;
+                        }
+                        if (mode == "mariadb_trigger_4031") {
+                            c.send(errPkt(cseq + 1, 4031, "HY000",
+                                "Referenced trigger 'trg_missing' for the given action time and event type does not exist"));
+                            continue;
+                        }
+                        if (mode == "drop_query") {
+                            c.shutdown();
+                            return;
+                        }
+                        if (mode == "stmt_error") {
+                            c.send(errPkt(cseq + 1, 1146, "42S02", "Table 'db.missing_tbl' doesn't exist"));
+                            continue;
+                        }
+                    }
+                    c.send(okPkt(cseq + 1));
+                }
+            } catch () {
+            }
+        }();
+        return {"port": port, "done": done};
+    }
+
+    #! qore#10174: refused, failed, and lost MySQL connections emit fixed neutral text (keeping error code and
+    #! SQLSTATE, omitting alterr_diag) for restricted callers while trusted callers see full diagnostics
+    testNeutralConnectAndLostErrors() {
+        Program p = sandboxed(denyTestNet());
+
+        # the stand-in server has no TLS: a MariaDB Connector/C that verifies the server's certificate by default (as on
+        # Alpine Linux) requires TLS, and gives up with its own error 2026 before the login that the stand-in answers;
+        # this setting of the library lets it log in without TLS
+        *string old_tls = getenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION");
+        setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", "1");
+        on_exit {
+            if (exists old_tls) {
+                setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", old_tls);
+            } else {
+                unsetenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION");
+            }
+        }
+
+        # 1. Connect refused by server (ER_ACCESS_DENIED_ERROR 1045 / 28000)
+        {
+            hash<auto> st = startMysqlStandIn("refuse_login");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("the mysql server refused the connection (error 1045, SQLSTATE 28000)", sb_ex.desc);
+            assertEq(1045, sb_ex.arg.alterr_code);
+            assertEq("28000", sb_ex.arg.alterr);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted connect refusal must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-mysql-user") >= 0);
+            assertFalse(sb_ex.desc.find("10.99.88.77") >= 0);
+        }
+        {
+            hash<auto> st = startMysqlStandIn("refuse_login");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            Datasource ds(cfg);
+            hash<ExceptionInfo> host_ex;
+            try {
+                ds.open();
+                ds.close();
+                fail("expected DBI:MYSQL:CONNECT-ERROR");
+            } catch (hash<ExceptionInfo> caught) {
+                host_ex = caught;
+            }
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", host_ex.err);
+            assertTrue(host_ex.desc.find("secret-mysql-user") >= 0,
+                sprintf("trusted caller must see server refusal text in %y", host_ex.desc));
+            assertTrue(host_ex.arg.alterr_diag.find("secret-mysql-user") >= 0);
+        }
+
+        # 1b. Connect refused by MySQL 8 server code >= 3000 (ER_ACCOUNT_HAS_BEEN_LOCKED 3118 / HY000)
+        {
+            hash<auto> st = startMysqlStandIn("refuse_locked_3118");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("the mysql server refused the connection (error 3118, SQLSTATE HY000)", sb_ex.desc);
+            assertEq(3118, sb_ex.arg.alterr_code);
+            assertEq("HY000", sb_ex.arg.alterr);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted 3118 connect refusal must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-mysql-user") >= 0);
+        }
+
+        # 1c. Connect refused by MariaDB server code 2142 (inside client range 2000..2999)
+        {
+            hash<auto> st = startMysqlStandIn("refuse_tls_2142", "11.4.2-MariaDB");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("the mysql server refused the connection (error 2142, SQLSTATE HY000)", sb_ex.desc);
+            assertEq(2142, sb_ex.arg.alterr_code);
+            assertEq("HY000", sb_ex.arg.alterr);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted MariaDB 2142 connect refusal must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-mysql-user") >= 0);
+        }
+
+        # 2. Connect failed without server code (peer drops before handshake): omits both alterr_code and alterr_diag
+        {
+            hash<auto> st = startMysqlStandIn("drop_connect");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("cannot connect to the mysql server", sb_ex.desc);
+            assertFalse(exists sb_ex.arg.alterr_code,
+                sprintf("restricted client connect failure must omit alterr_code: %y", sb_ex.arg));
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted connect failure must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("127.0.0.1") >= 0);
+        }
+        {
+            hash<auto> st = startMysqlStandIn("drop_connect");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            Datasource ds(cfg);
+            hash<ExceptionInfo> host_ex;
+            try {
+                ds.open();
+                ds.close();
+                fail("expected DBI:MYSQL:CONNECT-ERROR");
+            } catch (hash<ExceptionInfo> caught) {
+                host_ex = caught;
+            }
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", host_ex.err);
+            assertTrue(exists host_ex.arg.alterr_code && host_ex.arg.alterr_code >= 2000);
+            assertTrue(exists host_ex.arg.alterr_diag && host_ex.arg.alterr_diag.val());
+        }
+
+        # 3. Working connection lost with server shutdown error (ER_SERVER_SHUTDOWN 1053 / 08S01)
+        {
+            hash<auto> st = startMysqlStandIn("fatal_query");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq("the connection to the mysql server was lost (error 1053, SQLSTATE 08S01)", sb_ex.desc);
+            assertEq(1053, sb_ex.arg.alterr_code);
+            assertEq("08S01", sb_ex.arg.alterr);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted lost connection must omit alterr_diag: %y", sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-pooler-user") >= 0);
+        }
+        {
+            hash<auto> st = startMysqlStandIn("fatal_query");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            Datasource ds(cfg);
+            hash<ExceptionInfo> host_ex;
+            try {
+                ds.open();
+                ds.select("SELECT 1");
+                fail("expected server shutdown error");
+            } catch (hash<ExceptionInfo> caught) {
+                host_ex = caught;
+            }
+            ds.close();
+            st.done.waitForZero();
+            assertTrue(host_ex.desc.find("secret-pooler-user") >= 0,
+                sprintf("trusted caller must see server shutdown text in %y", host_ex.desc));
+            assertTrue(host_ex.arg.alterr_diag.find("secret-pooler-user") >= 0);
+        }
+
+        # 3b. Working connection lost with non-08 SQLSTATE server codes (MySQL 4031 / HY000, MariaDB 1927 / 70100)
+        foreach hash<auto> row in ((
+            {"mode": "timeout_4031", "ver": "8.0.0-standin", "code": 4031, "state": "HY000"},
+            {"mode": "killed_1927", "ver": "11.4.2-MariaDB", "code": 1927, "state": "70100"},
+        )) {
+            hash<auto> st = startMysqlStandIn(row.mode, row.ver);
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq(sprintf("the connection to the mysql server was lost (error %d, SQLSTATE %s)",
+                row.code, row.state), sb_ex.desc, row.mode);
+            assertEq(row.code, sb_ex.arg.alterr_code, row.mode);
+            assertEq(row.state, sb_ex.arg.alterr, row.mode);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted %s must omit alterr_diag: %y", row.mode, sb_ex.arg));
+            assertFalse(sb_ex.desc.find("secret-pooler-user") >= 0, row.mode);
+        }
+
+        # 3c. On MariaDB, 4031 is ER_REFERENCED_TRG_DOES_NOT_EXIST (ordinary statement error on working connection)
+        {
+            hash<auto> st = startMysqlStandIn("mariadb_trigger_4031", "11.4.2-MariaDB");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq(4031, sb_ex.arg.alterr_code);
+            assertTrue(sb_ex.desc.find("trg_missing") >= 0,
+                sprintf("MariaDB 4031 must be reported as statement error: %y", sb_ex.desc));
+            assertTrue(sb_ex.arg.alterr_diag.find("trg_missing") >= 0);
+        }
+
+        # 4. Working connection dropped mid-query (triggers reconnect -> cannot connect) and mid-commit (lost)
+        {
+            hash<auto> st = startMysqlStandIn("drop_query");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:CONNECT-ERROR", sb_ex.err);
+            assertEq("cannot connect to the mysql server", sb_ex.desc);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted failed reconnect must omit alterr_diag: %y", sb_ex.arg));
+        }
+        {
+            hash<auto> st = startMysqlStandIn("drop_commit");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("commit_ex", cfg);
+            st.done.waitForZero();
+            assertEq("DBI:MYSQL:COMMIT-ERROR", sb_ex.err);
+            assertEq("the connection to the mysql server was lost", sb_ex.desc);
+            assertTrue(sb_ex.arg.commit_outcome_unknown);
+            assertFalse(exists sb_ex.arg.alterr_diag,
+                sprintf("restricted lost commit must omit alterr_diag: %y", sb_ex.arg));
+        }
+
+        # 5. Normal statement error on a working connection still reports statement text & alterr_diag
+        {
+            hash<auto> st = startMysqlStandIn("stmt_error");
+            hash<auto> cfg = dummy({"host": "127.0.0.1", "port": st.port});
+            hash<ExceptionInfo> sb_ex = p.callFunction("select_ex", cfg, "SELECT 1");
+            st.done.waitForZero();
+            assertEq(1146, sb_ex.arg.alterr_code);
+            assertEq("42S02", sb_ex.arg.alterr);
+            assertTrue(sb_ex.desc.find("missing_tbl") >= 0,
+                sprintf("working statement error must still be reported: %y", sb_ex.desc));
+            assertTrue(sb_ex.arg.alterr_diag.find("missing_tbl") >= 0);
+        }
+
+        # 6. Invalid host character hides byte/offset from restricted callers
+        {
+            hash<ExceptionInfo> sb_ex = p.callFunction("open_ex", dummy({"host": "bad;host", "port": 3306}));
+            assertEq("DBI:MYSQL:HOST-ERROR", sb_ex.err);
+            assertEq("the host name of the MySQL connection is not valid", sb_ex.desc);
+        }
+        {
+            Datasource ds(dummy({"host": "bad;host", "port": 3306}));
+            hash<ExceptionInfo> host_ex;
+            try {
+                ds.open();
+                fail("expected DBI:MYSQL:HOST-ERROR");
+            } catch (hash<ExceptionInfo> caught) {
+                host_ex = caught;
+            }
+            assertEq("DBI:MYSQL:HOST-ERROR", host_ex.err);
+            assertRegex("0x3b.*offset 3", host_ex.desc);
+        }
     }
 
     #! returns a shell-quoted string

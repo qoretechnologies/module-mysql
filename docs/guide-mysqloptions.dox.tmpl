@@ -4,6 +4,29 @@
 
     @tableofcontents
 
+    @section mysql_response_size Result Size Limit (\c max_response_size)
+
+    The \c "max_response_size" option (non-negative integer, default: \c 0, meaning no limit; negative or non-integer
+    values raise \c DBI:MYSQL:OPTION-ERROR) limits the size in bytes of a single MySQL query result:
+    - Counting: server payload bytes plus 8 bytes per cell (at least 8 bytes per row), matching the \c pgsql driver.
+      For \c SQLStatement, all rows fetched across a single execution count cumulatively toward \c max_response_size.
+    - When \c 0 (the default), non-prepared queries use \c mysql_store_result() with no additional overhead.
+    - When non-zero, non-prepared queries stream rows via \c mysql_use_result() and prepared statements check
+      column lengths before allocating buffers in \c refetchTruncated() and as each row arrives; exceeding the limit
+      raises \c DBI:MYSQL:RESPONSE-SIZE-ERROR naming \c max_response_size and the limit.  Note that the native client
+      library reads one full row into its client packet buffer (up to \c max_allowed_packet) before the driver checks
+      \c max_response_size.
+    - On early exit from a non-prepared unbuffered result (limit exceeded, conversion or wire error,
+      \c DBI-SELECT-ROW-ERROR, or thread cancellation), and on \c DBI:MYSQL:RESPONSE-SIZE-ERROR for a prepared
+      statement (other early exits from a prepared statement drain via \c mysql_stmt_close()), the driver drains up
+      to 1 MiB of remaining unread data without storing Qore values so small rests keep the connection and any open
+      transaction intact; if the remaining unread data exceeds 1 MiB (or a client/connection-ending error occurred),
+      the driver closes the socket and aborts the connection instead of draining an unbounded rest, which rolls back
+      any open transaction on the server, chains a \c DBI:MYSQL:CONNECTION-ERROR with \c arg.transaction_lost = \c True
+      when in a transaction, and avoids \c "Commands out of sync" on the next command.  Server-side SQL errors (such
+      as \c ER_SUBQUERY_NO_1_ROW) end the result set cleanly on the wire and leave the connection and any open
+      transaction intact.
+
     @section mysql_sandbox Sandboxing
 
     In a %Qore version that checks DBI connections against the sandbox, a connection opened by code governed by a
@@ -58,8 +81,9 @@
 
     The client library completes a login with values of the process that it runs in: the password in the
     \c MYSQL_PWD environment variable if the datasource has no password, the name of the system user if it has no user
-    name, and, over a UNIX socket, the system user itself, which the server can read from the socket; and, if the server
-    asks for such a login, the Kerberos ticket of the process or an answer from its terminal.
+    name (an empty password or user counts as none), and, over a UNIX socket, the system user itself, which the server
+    can read from the socket; and, if the server asks for such a login, the Kerberos ticket of the process or an answer
+    from its terminal.
 
     A connection uses none of these values:
     - if the \c no-process-defaults option of the datasource is \c True

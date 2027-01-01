@@ -1,4 +1,13 @@
 -----------
+Version 2.6
+-----------
+
+* errors of refused, failed, and lost MySQL connections emit fixed neutral text (keeping machine-readable error codes and SQLSTATE without client library or server diagnostic text) for restricted callers (qore#10174)
+* added the max_response_size datasource option to cap the result size of a single query (qore#10299)
+* prepared-statement BLOB and string bind buffers are capped at 64 KiB initially and allocated on demand
+* a prepared statement whose bind failed is not executed until it is bound again
+
+-----------
 Version 2.5
 -----------
 
