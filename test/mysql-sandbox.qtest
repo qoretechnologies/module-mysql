@@ -737,6 +737,19 @@ printf(\"open=%%s\\n\", p.callFunction(\"open\"));
     testNeutralConnectAndLostErrors() {
         Program p = sandboxed(denyTestNet());
 
+        # the stand-in server has no TLS: a MariaDB Connector/C that verifies the server's certificate by default (as on
+        # Alpine Linux) requires TLS, and gives up with its own error 2026 before the login that the stand-in answers;
+        # this setting of the library lets it log in without TLS
+        *string old_tls = getenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION");
+        setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", "1");
+        on_exit {
+            if (exists old_tls) {
+                setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", old_tls);
+            } else {
+                unsetenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION");
+            }
+        }
+
         # 1. Connect refused by server (ER_ACCESS_DENIED_ERROR 1045 / 28000)
         {
             hash<auto> st = startMysqlStandIn("refuse_login");
