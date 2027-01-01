@@ -7,13 +7,13 @@
     With appropriate versions of MySQL (version 5+), stored procedure execution is supported; the following is an example of a stored procedure call:
 
     Example MySQL function:
-    @code{.py}
+    @code{.sql}
 delimiter //
 create procedure get_family (in id int, out fname varchar(32))
 begin
    select name into fname from family where family_id = id;
-end;
-//
+end//
+delimiter ;
     @endcode
 
     Qore code to call this function:
@@ -23,7 +23,7 @@ printf("%N\n", result);
     @endcode
 
     Resulting in:
-    @code{.py}
+    @code{.txt}
 hash: (1 member)
   name : "Smith"
     @endcode
